@@ -366,20 +366,33 @@ pub(super) fn handle_unlock_both_input(app: &mut App, code: KeyCode, step: JoinS
 }
 
 /// Closes the password editor (wiping what was typed) when the key it edits
-/// can no longer take a password: an outdated vault only takes a reset.
-pub(super) fn close_stale_key_editor(app: &mut App) {
+/// can no longer take a password: an outdated vault only takes a reset, and
+/// a locked Enhanced vault only both passwords (the two-step prompt opens
+/// instead, from `ask_unlock`). `status` is the new one, not yet in `app`.
+pub(super) fn close_stale_key_editor(app: &mut App, status: &Status) {
+    if app.active_popup != ActivePopup::EditSetting {
+        return;
+    }
     let outdated = matches!(
         app.active_settings()
             .get(app.settings_selected)
             .map(|s| &s.kind),
         Some(SettingKind::Outdated)
     );
-    if app.active_popup == ActivePopup::EditSetting && outdated {
+    let needs_both =
+        status.locked && status.enhanced && selected_key_kind(app) == Some(KeyKind::Data);
+    if outdated {
         clear_input(app);
         app.active_popup = ActivePopup::None;
         app.push_log(
             "[ WARN] The saved keys are from an older version: the password editor was closed",
         );
+    } else if needs_both {
+        clear_input(app);
+        app.active_popup = ActivePopup::None;
+        // asked again, now with both passwords
+        app.unlock_asked = false;
+        app.push_log("[ INFO] Enhanced security is on: unlock with both passwords");
     }
 }
 
@@ -785,6 +798,9 @@ pub(super) fn send_password_from_input(app: &mut App) -> bool {
         if kind == KeyKind::Data && unlock_wait(app) > 0 {
             // the daemon would refuse it without looking at the password
             log_unlock_wait(app);
+        } else if kind == KeyKind::Data && is_enhanced(app) {
+            // one password can't open an Enhanced vault: nothing is sent
+            app.push_log("[ WARN] Enhanced security is on: unlock with both passwords");
         } else if kind == KeyKind::Data {
             app.outbox.push(Command::Unlock(PasswordUpdate {
                 password: Zeroizing::new(app.input_buf.as_bytes().to_vec()),

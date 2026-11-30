@@ -1001,6 +1001,8 @@ mod tests {
         unsupported: AtomicBool,
         /// Only deleting fails (a keychain that reads but refuses changes).
         fail_delete: AtomicBool,
+        /// Only saving fails.
+        fail_set: AtomicBool,
     }
 
     impl MemStore {
@@ -1037,6 +1039,9 @@ mod tests {
         fn set(&self, item: Item, secret: &[u8]) -> Result<(), KeychainErrors> {
             if let Some(e) = self.refusal() {
                 return Err(e);
+            }
+            if self.fail_set.load(Ordering::SeqCst) {
+                return Err(KeychainErrors::Failed);
             }
             self.items
                 .blocking_lock()
@@ -1756,6 +1761,38 @@ mod tests {
             Err(DaemonError::StorageFailed)
         );
         assert_eq!(dek(&daemon).await, after_auth);
+    }
+
+    /// Test that automatic login is shown as off only once its keychain key
+    /// is really gone: a data-password change the keychain refuses, with
+    /// the removal refused too, keeps it on (the old key may still open the
+    /// vault), and with a working removal turns it off
+    #[tokio::test]
+    async fn test_auto_login_kept_when_removal_fails() {
+        let storage = TestStorage::new("auto-removal-fails");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        ask(&daemon, Request::SetAutoLogin(true)).await.unwrap();
+
+        // the same password: the keychain key still opens the vault
+        storage.store.fail.store(true, Ordering::SeqCst);
+        ask(&daemon, Request::SetDataPassword(update(DATA_PW)))
+            .await
+            .unwrap();
+        assert!(daemon.status().await.auto_login);
+        storage.store.fail.store(false, Ordering::SeqCst);
+        assert!(storage.store.has(Item::DataKey).await);
+
+        // only the new key is refused: the old one is removed, then off
+        storage.store.fail_set.store(true, Ordering::SeqCst);
+        ask(
+            &daemon,
+            Request::SetDataPassword(update(b"a new data password")),
+        )
+        .await
+        .unwrap();
+        assert!(!daemon.status().await.auto_login);
+        assert!(!storage.store.has(Item::DataKey).await);
     }
 
     /// Test that a locked daemon's reported mode follows the vault file it

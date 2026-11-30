@@ -2739,4 +2739,40 @@ mod tests {
         assert_ne!(app.active_popup, ActivePopup::EditSetting);
         assert!(app.input_buf.is_empty());
     }
+
+    /// Test that the Data key editor, opened while the vault was locked in
+    /// Standard mode, never sends a one-password unlock once the vault is
+    /// Enhanced: a refresh closes it (wiped) and opens the two-step prompt,
+    /// and a send without that refresh is refused
+    #[test]
+    fn test_key_editor_no_single_unlock_when_enhanced() {
+        let standard = Status {
+            enhanced: false,
+            ..locked_enhanced()
+        };
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(standard));
+        app.active_popup = ActivePopup::None;
+        select(&mut app, DATA_KEY_LABEL);
+        app.active_popup = ActivePopup::EditSetting;
+        for c in "standardpass".chars() {
+            push_input(&mut app, c);
+        }
+
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        assert_eq!(app.active_popup, ActivePopup::UnlockBoth(JoinStep::Auth));
+        assert!(app.input_buf.is_empty());
+        assert!(app.outbox.is_empty());
+
+        // the status already says Enhanced, the editor is open anyway
+        app.active_popup = ActivePopup::EditSetting;
+        for c in "standardpass".chars() {
+            push_input(&mut app, c);
+        }
+        input::send_password_from_input(&mut app);
+        assert!(
+            !app.outbox.iter().any(|c| matches!(c, Command::Unlock(_))),
+            "one-password unlock sent to an Enhanced vault"
+        );
+    }
 }

@@ -419,7 +419,10 @@ already set. The old password is **not** required (his decision).
 - New `pw2`: derive with the existing `d_salt`; the KEK changes (see
   below); with automatic login, replace the keychain `data-key`. If the
   keychain refuses, the old item is deleted and automatic login turns off
-  (a stale key must not stay behind).
+  (a stale key must not stay behind). If deleting fails too, the item may
+  still open the vault (a pw2 "change" to the same password), so automatic
+  login stays shown as on, an error is logged, and the user turns it off
+  once the keychain works.
 - Whenever the KEK changes (pw2 in either mode, pw1 in Enhanced mode) a
   **new DEK** is made, wrapped under the new KEK and used for the new
   file. Whoever opened an older copy of the file with the old passwords
@@ -471,8 +474,8 @@ decision: Standard by default, Enhanced offered as recommended).
   for pw1 and M for pw2 would run Argon2 only N + M times and test the
   N x M pairs with a cheap HKDF and a GCM tag. With it every pair costs a
   full Argon2 run (64 MiB) of its own. An unlock costs three Argon2 runs
-  (pw1, pw2, the pair); so does a password change in Enhanced mode (one
-  for the new password, one for the new pair). Learning `pw2` alone no
+  (pw1, pw2, the pair); a password change in Enhanced mode costs two (the
+  new password, then the new pair). Learning `pw2` alone no
   longer gives the auth key directly, but it does not keep pw1 safe
   either: whoever knows pw2 and has the file can still test pw1 guesses
   offline, at two Argon2 runs per guess (pw1, then the pair) followed by
@@ -803,6 +806,12 @@ data nonce (12) || AES-256-GCM(DEK, plaintext) (n*4096 + 16)  AAD = header || "c
   version (made by a newer build?) and never says "outdated" or deletes
   anything; unlocking it is `StorageFailed`. There is no migration (his
   decision: the app is in testing, he resets his devices).
+
+Preparing the directory: every directory created on the way (the data
+directory and any missing parent) gets its parent fsynced, so the new
+entries are on disk before storage reports ready. If a sync fails, those
+directories are removed again (only while empty) and storage isn't ready;
+the next start sees them missing and creates and syncs them again.
 
 Reading: the directory is re-checked; the file must be a regular file of ours
 with no group/other bits and at most 4 MiB, checked before reading and bounded

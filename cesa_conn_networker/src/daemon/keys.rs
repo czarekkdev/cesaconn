@@ -151,11 +151,21 @@ impl Daemon {
             let saved = blocking(move || store.set(Item::DataKey, d_key.as_slice())).await;
 
             if !matches!(saved, Ok(Ok(()))) {
-                // the old keychain key no longer opens the vault: remove it
+                // the old keychain key may no longer open the vault: remove
+                // it. Only a confirmed removal turns automatic login off; a
+                // key that stays (it still opens the vault if the password
+                // didn't change) keeps it shown as on, so it can be turned
+                // off once the keychain works again
                 let store = storage.store.clone();
-                let _ = blocking(move || store.delete(Item::DataKey)).await;
-                self.keys.write().await.auto_login = false;
-                warn!("automatic login turned off: the keychain refused the new key");
+                let removed = blocking(move || store.delete(Item::DataKey)).await;
+                if matches!(removed, Ok(Ok(()))) {
+                    self.keys.write().await.auto_login = false;
+                    warn!("automatic login turned off: the keychain refused the new key");
+                } else {
+                    error!(
+                        "the keychain refused the new key and removing the old one failed: automatic login stays on, turn it off when the keychain works"
+                    );
+                }
             }
         }
 
