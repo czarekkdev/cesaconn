@@ -546,6 +546,19 @@ mod tests {
         );
     }
 
+    /// Test that `derive_kek` gives the KEK it gave with hkdf 0.12 / blake2
+    /// 0.10 for a 32-byte data key: covers the real label and input handling,
+    /// so a saved vault still opens after a library upgrade
+    #[test]
+    fn test_derive_kek_known_answer() {
+        let kek = derive_kek(&DataKey::from_bytes(&[0x44; 32]), &[0x33; 32]).unwrap();
+        let hex: String = kek.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "f0a47600fc5b958176d492c21f95631cf2f68ae94164604b54e0adf15a273a00"
+        );
+    }
+
     fn contents(config: &[u8]) -> VaultContents {
         VaultContents {
             a_key: AuthKey::from_bytes(&[0xA1; 32]),
