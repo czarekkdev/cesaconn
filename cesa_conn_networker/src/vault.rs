@@ -583,16 +583,17 @@ pub fn prepare_dir(dir: &Path) -> Result<PathBuf, VaultErrors> {
 }
 
 /// [`prepare_dir`] with the directory fsync passed in (tests make it fail).
-/// If a sync fails, the directories this call created are removed again
-/// (innermost first, only if still empty), so the next attempt sees them
-/// missing and creates and syncs them again: the sync work isn't lost.
+/// Every directory on the path that is ours (the data directory and its
+/// ancestors up to the first one owned by someone else, e.g. root) gets
+/// its parent fsynced on every call, not only the ones this call created:
+/// a directory left by an earlier attempt whose sync failed is made
+/// durable too. Directories we didn't create are never ours, so this
+/// covers every entry we could have made. Any failed sync is an error.
 fn prepare_dir_with(
     dir: &Path,
     sync: impl Fn(&Path) -> Result<(), VaultErrors>,
 ) -> Result<PathBuf, VaultErrors> {
     use std::os::unix::fs::DirBuilderExt;
-
-    let missing = missing_dirs(dir);
 
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|_| VaultErrors::Io)?;
@@ -606,27 +607,27 @@ fn prepare_dir_with(
 
     check_private_dir(dir).map_err(|_| VaultErrors::InsecureDirectory)?;
 
-    let synced = missing.iter().try_for_each(|created| {
-        let parent = created.parent().ok_or(VaultErrors::Io)?;
-        sync(parent)
-    });
-    if let Err(e) = synced {
-        for created in missing.iter().rev() {
-            // best effort: a directory that isn't empty any more stays
-            let _ = std::fs::remove_dir(created);
-        }
-        return Err(e);
+    for own in own_dirs(dir) {
+        let parent = own.parent().ok_or(VaultErrors::Io)?;
+        sync(parent)?;
     }
 
     Ok(dir.to_path_buf())
 }
 
-/// The directories of `dir` (itself included) that don't exist yet,
-/// outermost first: the ones `prepare_dir` creates and must make durable.
-fn missing_dirs(dir: &Path) -> Vec<&Path> {
+/// `dir` and its ancestors owned by this user, outermost first, stopping
+/// at the first one that isn't (or at the root): the directories whose
+/// entries `prepare_dir` makes durable.
+fn own_dirs(dir: &Path) -> Vec<&Path> {
+    use std::os::unix::fs::MetadataExt;
+
+    let me = nix::unistd::geteuid().as_raw();
     let mut list: Vec<&Path> = dir
         .ancestors()
-        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .take_while(|d| {
+            d.parent().is_some_and(|p| !p.as_os_str().is_empty())
+                && std::fs::metadata(d).is_ok_and(|m| m.uid() == me)
+        })
         .collect();
     list.reverse();
     list
@@ -1260,75 +1261,52 @@ mod tests {
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
-    /// Test that prepare_dir fsyncs the parent of every directory it
-    /// creates, and that a failed sync isn't lost: the call fails, the
-    /// created directories are removed, and the retry creates and syncs
-    /// all of them again
+    /// Test that prepare_dir fsyncs the parent of every directory of ours
+    /// on the path, every time: also a directory left behind by an earlier
+    /// attempt (it exists, but its entry was never synced), and that a
+    /// failed sync is an error
     #[test]
-    fn test_prepare_dir_sync_failure_retried() {
+    fn test_prepare_dir_syncs_own_dirs() {
         use std::cell::RefCell;
 
-        let base = std::env::temp_dir().join(format!("cesa-vault-syncfail-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cesa-vault-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.join("a").join("b").join("data");
-        let parents = vec![base.clone(), base.join("a"), base.join("a/b")];
+        // left by an earlier attempt: exists, never synced
+        std::fs::create_dir(base.join("a")).unwrap();
+        let needed = [base.clone(), base.join("a"), base.join("a/b")];
 
-        // the second sync fails
         let calls = RefCell::new(Vec::new());
-        let failing = |d: &Path| {
+        let recording = |d: &Path| {
             calls.borrow_mut().push(d.to_path_buf());
-            if calls.borrow().len() == 2 {
+            Ok(())
+        };
+        assert_eq!(prepare_dir_with(&dir, recording).unwrap(), dir);
+        for parent in &needed {
+            assert!(calls.borrow().contains(parent), "{parent:?} not synced");
+        }
+
+        // already there: synced again all the same
+        let calls = RefCell::new(Vec::new());
+        let recording = |d: &Path| {
+            calls.borrow_mut().push(d.to_path_buf());
+            Ok(())
+        };
+        assert_eq!(prepare_dir_with(&dir, recording).unwrap(), dir);
+        for parent in &needed {
+            assert!(calls.borrow().contains(parent), "{parent:?} not synced");
+        }
+
+        // a failed sync: not ready
+        let failing = |d: &Path| {
+            if d == base.join("a") {
                 Err(VaultErrors::Io)
             } else {
                 Ok(())
             }
         };
         assert_eq!(prepare_dir_with(&dir, failing).err(), Some(VaultErrors::Io));
-        assert!(!base.join("a").exists());
-
-        // the retry syncs every parent, outermost first
-        let calls = RefCell::new(Vec::new());
-        let recording = |d: &Path| {
-            calls.borrow_mut().push(d.to_path_buf());
-            Ok(())
-        };
-        assert_eq!(prepare_dir_with(&dir, recording).unwrap(), dir);
-        assert_eq!(*calls.borrow(), parents);
-
-        // already there: nothing synced
-        let calls = RefCell::new(Vec::new());
-        let recording = |d: &Path| {
-            calls.borrow_mut().push(d.to_path_buf());
-            Ok(())
-        };
-        assert_eq!(prepare_dir_with(&dir, recording).unwrap(), dir);
-        assert!(calls.borrow().is_empty());
-
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    /// Test that every directory prepare_dir creates is found (so its
-    /// parent gets fsynced), outermost first, and that an existing
-    /// directory needs nothing created and is only checked
-    #[test]
-    fn test_prepare_dir_creates_and_syncs_ancestors() {
-        let base = std::env::temp_dir().join(format!("cesa-vault-mkdirs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-
-        let dir = base.join("a").join("b").join("data");
-        assert_eq!(
-            missing_dirs(&dir),
-            [base.join("a"), base.join("a/b"), dir.clone()]
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(prepare_dir(&dir).unwrap(), dir);
-        assert!(missing_dirs(&dir).is_empty());
-        // already there: nothing to create, still fine
-        assert_eq!(prepare_dir(&dir).unwrap(), dir);
 
         std::fs::remove_dir_all(&base).unwrap();
     }

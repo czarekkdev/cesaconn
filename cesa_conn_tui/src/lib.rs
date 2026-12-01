@@ -2775,4 +2775,29 @@ mod tests {
             "one-password unlock sent to an Enhanced vault"
         );
     }
+
+    /// Test that the Auth key editor, open while the vault was locked in
+    /// Standard mode, is closed (wiped) when the vault turns out Enhanced,
+    /// and the two-step prompt opens: it takes both passwords, not "the
+    /// data password first"
+    #[test]
+    fn test_auth_editor_closed_when_enhanced() {
+        let standard = Status {
+            enhanced: false,
+            ..locked_enhanced()
+        };
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(standard));
+        app.active_popup = ActivePopup::None;
+        select(&mut app, AUTH_KEY_LABEL);
+        app.active_popup = ActivePopup::EditSetting;
+        for c in "authsecret".chars() {
+            push_input(&mut app, c);
+        }
+
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        assert_eq!(app.active_popup, ActivePopup::UnlockBoth(JoinStep::Auth));
+        assert!(app.input_buf.is_empty());
+        assert!(app.outbox.is_empty());
+    }
 }

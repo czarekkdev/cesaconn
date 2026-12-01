@@ -378,6 +378,10 @@ pub struct Daemon {
     resets: std::sync::atomic::AtomicU64,
     // one Argon2 run (64 MiB) at a time, so clients can't stack up memory
     derive_slot: Arc<Semaphore>,
+    /// Signalled each time an unlock has read the vault file (tests pause
+    /// there to change the file under it).
+    #[cfg(test)]
+    vault_read: tokio::sync::Notify,
     // one state change (set password / unlock / auto-login / sync) at a time, end to end
     change_slot: Arc<Semaphore>,
     storage: Option<Storage>,
@@ -485,6 +489,8 @@ impl Daemon {
             trusted_peers: RwLock::default(),
             resets: std::sync::atomic::AtomicU64::new(0),
             derive_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            vault_read: tokio::sync::Notify::new(),
             change_slot: Arc::new(Semaphore::new(1)),
             storage,
             network: RwLock::default(),
@@ -1793,6 +1799,53 @@ mod tests {
         .unwrap();
         assert!(!daemon.status().await.auto_login);
         assert!(!storage.store.has(Item::DataKey).await);
+    }
+
+    /// Test that an unlock uses the one vault file it read: derivation is
+    /// paused right after the read, the file is replaced by another vault
+    /// with the same passwords but other salts, and the unlock still opens
+    /// the first one (a second read after deriving would fail it and count
+    /// a wrong password). Both `Unlock` and `UnlockBoth`
+    #[tokio::test]
+    async fn test_unlock_uses_one_snapshot() {
+        for enhanced in [false, true] {
+            let name = if enhanced { "snap-enh" } else { "snap-std" };
+            let other = TestStorage::new(&format!("{name}-other"));
+            let daemon = other.daemon().await;
+            setup(&daemon).await;
+            if enhanced {
+                ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+            }
+            drop(daemon);
+
+            let storage = TestStorage::new(name);
+            let daemon = storage.daemon().await;
+            setup(&daemon).await;
+            if enhanced {
+                ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+            }
+            let expected = key_bytes(&daemon).await;
+            drop(daemon);
+            let daemon = storage.daemon().await;
+
+            let busy = daemon.derive_slot.clone().acquire_owned().await.unwrap();
+            let request = if enhanced {
+                both(AUTH_PW, DATA_PW)
+            } else {
+                Request::Unlock(update(DATA_PW))
+            };
+            let unlocking = {
+                let daemon = daemon.clone();
+                tokio::spawn(async move { ask(&daemon, request).await })
+            };
+            daemon.vault_read.notified().await;
+            std::fs::copy(other.path(), storage.path()).unwrap();
+            drop(busy);
+
+            assert_eq!(unlocking.await.unwrap(), Ok(()), "{name}");
+            assert_eq!(key_bytes(&daemon).await, expected, "{name}");
+            assert_eq!(daemon.keys.read().await.unlock_failures, 0, "{name}");
+        }
     }
 
     /// Test that a locked daemon's reported mode follows the vault file it

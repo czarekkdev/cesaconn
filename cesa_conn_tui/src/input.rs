@@ -379,8 +379,8 @@ pub(super) fn close_stale_key_editor(app: &mut App, status: &Status) {
             .map(|s| &s.kind),
         Some(SettingKind::Outdated)
     );
-    let needs_both =
-        status.locked && status.enhanced && selected_key_kind(app) == Some(KeyKind::Data);
+    // either key's editor: a locked Enhanced vault takes only both
+    let needs_both = status.locked && status.enhanced && selected_key_kind(app).is_some();
     if outdated {
         clear_input(app);
         app.active_popup = ActivePopup::None;
@@ -798,7 +798,7 @@ pub(super) fn send_password_from_input(app: &mut App) -> bool {
         if kind == KeyKind::Data && unlock_wait(app) > 0 {
             // the daemon would refuse it without looking at the password
             log_unlock_wait(app);
-        } else if kind == KeyKind::Data && is_enhanced(app) {
+        } else if is_enhanced(app) {
             // one password can't open an Enhanced vault: nothing is sent
             app.push_log("[ WARN] Enhanced security is on: unlock with both passwords");
         } else if kind == KeyKind::Data {

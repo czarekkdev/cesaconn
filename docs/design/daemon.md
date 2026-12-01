@@ -768,9 +768,14 @@ data nonce (12) || AES-256-GCM(DEK, plaintext) (n*4096 + 16)  AAD = header || "c
 - The header is readable without any key (`read_header`): the daemon needs
   the mode and the salts before it can derive anything. It is
   authenticated: it is the AAD of both layers, and the wrapped DEK is bound
-  to it, so a changed salt or mode byte fails the unwrap. That can only
-  make the vault fail to open (counted as a wrong password), never open it
-  differently; whoever can change the file can delete it anyway.
+  to it. A changed salt makes the unwrap fail (counted as a wrong
+  password). A changed mode byte first changes which request the daemon
+  takes: a Standard vault flipped to Enhanced answers `Unlock` with
+  `NeedsBothPasswords` before any Argon2 (not counted); an `UnlockBoth`
+  then fails the unwrap and is counted. A vault flipped to Standard fails
+  the unwrap of an `Unlock` (counted). Either way the vault can only fail
+  to open, never open differently; whoever can change the file can delete
+  it anyway.
 - `plaintext = contents len (u32 LE) || contents || zeros`, padded to whole
   4096-byte blocks, so the size doesn't reveal how many peers or how much
   config there is. Unpadding is strict: every padding byte must be zero.
@@ -807,11 +812,13 @@ data nonce (12) || AES-256-GCM(DEK, plaintext) (n*4096 + 16)  AAD = header || "c
   anything; unlocking it is `StorageFailed`. There is no migration (his
   decision: the app is in testing, he resets his devices).
 
-Preparing the directory: every directory created on the way (the data
-directory and any missing parent) gets its parent fsynced, so the new
-entries are on disk before storage reports ready. If a sync fails, those
-directories are removed again (only while empty) and storage isn't ready;
-the next start sees them missing and creates and syncs them again.
+Preparing the directory: on every start, each directory on the path that
+belongs to this user (the data directory and its ancestors up to the first
+one owned by someone else, such as root) gets its parent fsynced, so every
+entry we could have created is on disk before storage reports ready. This
+also covers a directory left by an earlier start whose sync failed: it
+already exists, but it is synced again. A failed sync means storage isn't
+ready.
 
 Reading: the directory is re-checked; the file must be a regular file of ours
 with no group/other bits and at most 4 MiB, checked before reading and bounded

@@ -304,6 +304,8 @@ impl Daemon {
             .map_err(storage_error)?
             .ok_or(DaemonError::NotSaved)?;
         let header = vault::read_header(&file).map_err(storage_error)?;
+        #[cfg(test)]
+        self.vault_read.notify_one();
 
         // the status reports the mode of this same snapshot, so a UI told
         // NeedsBothPasswords (or BadRequest) asks with the right prompt next
