@@ -73,6 +73,10 @@ mod tests {
 
     use super::*;
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Test that key derivation succeeds with valid input
     #[test]
     fn test_derive_key_success() {
@@ -150,6 +154,14 @@ mod tests {
             .hash_password_into(b"password", &[0x02; 32], &mut expected)
             .unwrap();
         assert_eq!(*key, expected);
+
+        // fixed bytes, made with argon2 0.5.3 before the move to 0.6: a
+        // library upgrade must not change any key (saved vaults would no
+        // longer open)
+        assert_eq!(
+            hex(&*key),
+            "b6515c6542bf213975af826e98bfbb2956d9010bc6632a2608704da470ed8dfb"
+        );
 
         let mut default = [0u8; 32];
         Argon2::default()

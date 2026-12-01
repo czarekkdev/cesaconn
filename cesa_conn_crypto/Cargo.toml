@@ -5,14 +5,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
-aes-gcm = "0.10.3"
+aes-gcm = "0.11.1"
 # not direct users: only turn on wiping of the AES key schedule and the GHASH key
 # when a cipher is dropped (off by default in RustCrypto)
-aes = { version = "0.8.4", features = ["zeroize"] }
-ghash = { version = "0.5.1", features = ["zeroize"] }
-polyval = { version = "0.6.2", features = ["zeroize"] }
+aes = { version = "0.9.4", features = ["zeroize"] }
+ghash = { version = "0.6.0", features = ["zeroize"] }
+polyval = { version = "0.7.3", features = ["zeroize"] }
 rand = "0.10.0"
 zeroize = "1.8.2"
-x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
-argon2 = "0.5.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+argon2 = "0.6.0"
 tracing = "0.1"
