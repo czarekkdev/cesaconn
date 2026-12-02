@@ -36,7 +36,7 @@ impl fmt::Display for AESError {
 pub fn encrypt(key: &[u8; 32], data: &[u8]) -> Result<(Vec<u8>, [u8; 12]), AESError> {
     trace!(data_len = data.len(), "AES-256-GCM encrypt called");
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key));
 
     // Generate a cryptographically secure random nonce using OS entropy source
     // Nonce MUST be unique for every encryption with the same key
@@ -77,7 +77,7 @@ pub fn decrypt(
         "AES-256-GCM decrypt called"
     );
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key));
 
     // Dereference nonce_bytes to get owned [u8; 12] for Nonce::from
     let nonce = Nonce::from(*nonce_bytes);
@@ -106,7 +106,7 @@ pub fn encrypt_with_aad(
 ) -> Result<(Vec<u8>, [u8; 12]), AESError> {
     use aes_gcm::aead::Payload;
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key));
 
     // random nonce, never reused with the same key (callers use fresh keys or few messages)
     let mut nonce_bytes = [0u8; 12];
@@ -131,7 +131,7 @@ pub fn decrypt_with_aad(
 ) -> Result<Zeroizing<Vec<u8>>, AESError> {
     use aes_gcm::aead::Payload;
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key));
 
     cipher
         .decrypt(
@@ -149,6 +149,18 @@ pub fn decrypt_with_aad(
 mod tests {
 
     use super::*;
+
+    /// Test that a ciphertext made with aes-gcm 0.10.3 (before the move to
+    /// 0.11) still decrypts: saved vaults stay readable after the upgrade
+    #[test]
+    fn test_decrypt_known_answer() {
+        let ct: Vec<u8> = b"74927428a3a0f131c549bf4924d2e36dd4060f77ddc704f590c5820d5c99"
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let plain = decrypt_with_aad(&[0x11; 32], &ct, &[0x22; 12], b"header").unwrap();
+        assert_eq!(plain.as_slice(), b"cesaconn vault");
+    }
 
     /// Test that encryption produces different output than input
     #[test]
@@ -261,7 +273,9 @@ mod tests {
         let (ct, nonce) = encrypt_with_aad(&key, b"vault", b"header").unwrap();
 
         assert_eq!(
-            decrypt_with_aad(&key, &ct, &nonce, b"header").unwrap().as_slice(),
+            decrypt_with_aad(&key, &ct, &nonce, b"header")
+                .unwrap()
+                .as_slice(),
             b"vault"
         );
         assert!(decrypt_with_aad(&key, &ct, &nonce, b"headeR").is_err());
