@@ -38,9 +38,11 @@ pub fn calculate_shared_key(
     their_public: &[u8; 32],
 ) -> Option<Zeroizing<[u8; 32]>> {
     trace!("computing X25519 ECDH shared secret");
-    let private_key = Zeroizing::new(StaticSecret::from(*private_key));
+    // both wipe themselves on drop (x25519-dalek's `zeroize` feature,
+    // checked by test_secrets_zeroize_on_drop)
+    let private_key = StaticSecret::from(*private_key);
     let their_public = PublicKey::from(*their_public);
-    let shared_secret = Zeroizing::new(private_key.diffie_hellman(&their_public));
+    let shared_secret = private_key.diffie_hellman(&their_public);
 
     if !shared_secret.was_contributory() {
         return None;
@@ -64,6 +66,16 @@ pub fn generate_new_key_pair(random_data: &Zeroizing<[u8; 32]>) -> X25519KeyPair
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test (at compile time) that the secret key and the shared secret wipe
+    /// themselves on drop: without x25519-dalek's `zeroize` feature this
+    /// doesn't build
+    #[test]
+    fn test_secrets_zeroize_on_drop() {
+        fn wipes<T: zeroize::ZeroizeOnDrop>() {}
+        wipes::<StaticSecret>();
+        wipes::<x25519_dalek::SharedSecret>();
+    }
 
     /// Generates a random private key using OS entropy via `crand`.
     fn generate_private_key() -> Zeroizing<[u8; 32]> {

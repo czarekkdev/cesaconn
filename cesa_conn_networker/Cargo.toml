@@ -20,11 +20,11 @@ tokio-util = "0.7.18"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1.8.2"
-snow = "0.10.0"
+snow = "0.10.3"
 libcrux-ml-kem = "0.0.11"
-spake2 = "0.4.0"
-hkdf = "0.12.4"
-blake2 = "0.10.6"
+spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
+hkdf = "0.13.0"
+blake2 = "0.11.0"
 subtle = "2.6.1"
 libcrux-ml-dsa = "0.0.11"
 
