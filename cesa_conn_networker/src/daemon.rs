@@ -621,7 +621,8 @@ impl Daemon {
     /// Looks for a saved vault: if there is one the daemon starts locked
     /// (its header says which passwords open it), and with automatic login
     /// (Standard mode only) it unlocks itself from the keychain (and starts
-    /// networking if Sync is on).
+    /// networking if Sync is on). In Enhanced mode any automatic-login key
+    /// is removed unread.
     pub async fn start(self: &Arc<Self>) {
         let Some(storage) = &self.storage else {
             warn!("no storage: keys stay in RAM only and are gone after a restart");
@@ -673,6 +674,25 @@ impl Daemon {
             Err(e) => error!(error = %e, "the saved vault can't be read"),
         }
 
+        if enhanced {
+            // Enhanced mode keeps no key anywhere: a leftover is removed
+            // unread, so a keychain that refuses reads can't hide one
+            // (removing a missing key is not an error)
+            let store = storage.store.clone();
+            match blocking(move || store.delete(Item::DataKey)).await {
+                // nothing can be in a keychain this platform doesn't have
+                Ok(Ok(()) | Err(KeychainErrors::Unsupported)) => {}
+                _ => {
+                    // shown as on, so the user can turn it off (or reset)
+                    self.keys.write().await.auto_login = true;
+                    error!(
+                        "removing a possible automatic-login key failed with Enhanced security on: automatic login shown as on, turn it off when the keychain works"
+                    );
+                }
+            }
+            return;
+        }
+
         let store = storage.store.clone();
         let d_key = match blocking(move || store.get(Item::DataKey)).await {
             Ok(Ok(Some(d_key))) => d_key,
@@ -684,25 +704,6 @@ impl Daemon {
             }
             Err(_) => return,
         };
-
-        if enhanced {
-            // Enhanced mode keeps no key anywhere: a leftover is removed
-            drop(d_key);
-            let store = storage.store.clone();
-            let removed = blocking(move || store.delete(Item::DataKey)).await;
-            if matches!(removed, Ok(Ok(()))) {
-                warn!(
-                    "a leftover automatic-login key was found with Enhanced security on: removed"
-                );
-            } else {
-                // shown as on, so the user can turn it off (or reset)
-                self.keys.write().await.auto_login = true;
-                error!(
-                    "a leftover automatic-login key was found with Enhanced security on, and removing it failed"
-                );
-            }
-            return;
-        }
 
         self.keys.write().await.auto_login = true;
 
@@ -1756,6 +1757,18 @@ mod tests {
         ask(&daemon, both(newer_auth, new_data)).await.unwrap();
         assert_eq!(dek(&daemon).await, after_auth);
 
+        // Enhanced: the data password changes the KEK too
+        let newer_data = b"another data password";
+        ask(&daemon, Request::SetDataPassword(update(newer_data)))
+            .await
+            .unwrap();
+        let after_data = dek(&daemon).await;
+        assert_ne!(after_data, after_auth);
+        drop(daemon);
+        let daemon = storage.daemon().await;
+        ask(&daemon, both(newer_auth, newer_data)).await.unwrap();
+        assert_eq!(dek(&daemon).await, after_data);
+
         // a failed save keeps the old DEK and wrap (nothing on disk changed)
         let dir = storage.path().parent().unwrap().to_path_buf();
         {
@@ -1766,7 +1779,7 @@ mod tests {
             ask(&daemon, Request::SetDataPassword(update(DATA_PW))).await,
             Err(DaemonError::StorageFailed)
         );
-        assert_eq!(dek(&daemon).await, after_auth);
+        assert_eq!(dek(&daemon).await, after_data);
     }
 
     /// Test that automatic login is shown as off only once its keychain key
@@ -1834,11 +1847,21 @@ mod tests {
             } else {
                 Request::Unlock(update(DATA_PW))
             };
-            let unlocking = {
+            let mut unlocking = {
                 let daemon = daemon.clone();
                 tokio::spawn(async move { ask(&daemon, request).await })
             };
-            daemon.vault_read.notified().await;
+            // bounded, and an unlock that ends before reading the file
+            // fails here instead of waiting for a signal that never comes
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    () = daemon.vault_read.notified() => {}
+                    done = &mut unlocking => panic!("{name}: unlock ended before the read: {done:?}"),
+                }
+            })
+            .await
+            .expect("the unlock never read the vault file");
             std::fs::copy(other.path(), storage.path()).unwrap();
             drop(busy);
 
@@ -1914,6 +1937,135 @@ mod tests {
         let status = daemon.status().await;
         assert!(status.locked && status.enhanced && status.auto_login);
         assert!(storage.store.has(Item::DataKey).await);
+    }
+
+    /// Test that an Enhanced start removes an automatic-login key without
+    /// reading it first: a keychain that refuses reads and removals leaves
+    /// automatic login shown as on (a key may still be there), and a
+    /// platform without a keychain has nothing to remove (shown as off)
+    #[tokio::test]
+    async fn test_enhanced_start_removes_key_unread() {
+        let storage = TestStorage::new("enhanced-unread");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        let (_, d_key) = key_bytes(&daemon).await;
+        ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+        drop(daemon);
+
+        storage
+            .store
+            .items
+            .lock()
+            .await
+            .insert(Item::DataKey, Zeroizing::new(d_key.to_vec()));
+        storage.store.fail.store(true, Ordering::SeqCst);
+        let daemon = storage.daemon().await;
+        let status = daemon.status().await;
+        assert!(status.locked && status.enhanced && status.auto_login);
+        assert!(storage.store.has(Item::DataKey).await);
+        drop(daemon);
+
+        // without a keychain backend there is nothing to remove
+        let other = TestStorage::new("enhanced-unread-none");
+        other.store.unsupported.store(true, Ordering::SeqCst);
+        let daemon = other.daemon().await;
+        setup(&daemon).await;
+        ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+        drop(daemon);
+        let daemon = other.daemon().await;
+        let status = daemon.status().await;
+        assert!(status.locked && status.enhanced && !status.auto_login);
+    }
+
+    /// Test that automatic login can be turned off while locked (a leftover
+    /// the start couldn't remove): a refused removal keeps it on, a working
+    /// one turns it off and the key is gone; turning it on stays refused
+    #[tokio::test]
+    async fn test_auto_login_off_while_locked() {
+        let storage = TestStorage::new("auto-off-locked");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        let (_, d_key) = key_bytes(&daemon).await;
+        ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+        drop(daemon);
+
+        storage
+            .store
+            .items
+            .lock()
+            .await
+            .insert(Item::DataKey, Zeroizing::new(d_key.to_vec()));
+        storage.store.fail_delete.store(true, Ordering::SeqCst);
+        let daemon = storage.daemon().await;
+        assert!(daemon.status().await.auto_login);
+
+        assert_eq!(
+            ask(&daemon, Request::SetAutoLogin(false)).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert!(daemon.status().await.auto_login);
+        assert!(storage.store.has(Item::DataKey).await);
+
+        storage.store.fail_delete.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ask(&daemon, Request::SetAutoLogin(true)).await,
+            Err(DaemonError::Locked)
+        );
+        ask(&daemon, Request::SetAutoLogin(false)).await.unwrap();
+        let status = daemon.status().await;
+        assert!(status.locked && !status.auto_login);
+        assert!(!storage.store.has(Item::DataKey).await);
+    }
+
+    /// Test that whether a locked vault is outdated follows the file each
+    /// unlock reads, not what the start saw: a valid vault restored over an
+    /// outdated one unlocks, an outdated one put over a valid one answers
+    /// `VaultOutdated` (with the status saying so), no guess counted. Both
+    /// `Unlock` and `UnlockBoth`
+    #[tokio::test]
+    async fn test_outdated_follows_file() {
+        for enhanced in [false, true] {
+            let name = if enhanced { "outd-enh" } else { "outd-std" };
+            let storage = TestStorage::new(name);
+            let daemon = storage.daemon().await;
+            setup(&daemon).await;
+            if enhanced {
+                ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
+            }
+            drop(daemon);
+            let request = || {
+                if enhanced {
+                    both(AUTH_PW, DATA_PW)
+                } else {
+                    Request::Unlock(update(DATA_PW))
+                }
+            };
+            let valid = std::fs::read(storage.path()).unwrap();
+            let mut outdated = valid.clone();
+            outdated[8] = 2;
+
+            // started outdated, then the valid vault is restored
+            vault::write_file_atomic(&storage.path(), &outdated).unwrap();
+            let daemon = storage.daemon().await;
+            assert!(daemon.status().await.vault_outdated, "{name}");
+            vault::write_file_atomic(&storage.path(), &valid).unwrap();
+            assert_eq!(ask(&daemon, request()).await, Ok(()), "{name}");
+            assert!(!daemon.status().await.vault_outdated, "{name}");
+            drop(daemon);
+
+            // started valid, then an outdated vault is put in its place
+            let daemon = storage.daemon().await;
+            assert!(!daemon.status().await.vault_outdated, "{name}");
+            vault::write_file_atomic(&storage.path(), &outdated).unwrap();
+            assert_eq!(
+                ask(&daemon, request()).await,
+                Err(DaemonError::VaultOutdated),
+                "{name}"
+            );
+            let status = daemon.status().await;
+            assert!(status.locked && status.vault_outdated, "{name}");
+            assert_eq!(daemon.keys.read().await.unlock_failures, 0, "{name}");
+        }
     }
 
     /// Test that turning Enhanced on removes an automatic-login key the

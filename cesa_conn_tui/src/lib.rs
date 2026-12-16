@@ -216,6 +216,23 @@ pub struct App {
     /// Why the last unlock failed, shown in red in the unlock prompt that
     /// opens again (a log line alone is easy to miss).
     unlock_error: Option<&'static str>,
+    /// Which answers of "Enhanced on, automatic login off first" are in.
+    enhanced_steps: EnhancedOnSteps,
+    /// Automatic login went off but Enhanced security didn't come on:
+    /// shown in red in the Enhanced popup, which opens again for it.
+    enhanced_notice: Option<&'static [&'static str]>,
+}
+
+/// Turning Enhanced security on sends automatic login off first: two
+/// answers, one after the other, and only both say what changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EnhancedOnSteps {
+    /// Nothing to track.
+    Idle,
+    /// Automatic login off was sent with it: its answer comes first.
+    AwaitAutoLoginOff,
+    /// Enhanced on comes next; `auto_login_off` = automatic login went off.
+    AwaitEnhanced { auto_login_off: bool },
 }
 
 impl Default for App {
@@ -289,6 +306,8 @@ impl App {
             refresh_in_flight: false,
             unlock_asked: false,
             unlock_error: None,
+            enhanced_steps: EnhancedOnSteps::Idle,
+            enhanced_notice: None,
         }
     }
 
@@ -2399,28 +2418,245 @@ mod tests {
     }
 
     /// Test that automatic login left on with Enhanced security (a key the
-    /// daemon couldn't remove) is shown as on, so it can be turned off
+    /// daemon couldn't remove) is shown as on, so it can be turned off,
+    /// also while the vault is locked
     #[test]
     fn test_auto_login_leftover_shown_on() {
+        for status in [unlocked_saved(), locked_enhanced()] {
+            let mut app = App::new();
+            handle_link_event(
+                &mut app,
+                status_event(Status {
+                    enhanced: true,
+                    auto_login: true,
+                    ..status
+                }),
+            );
+            // the unlock prompt that opens by itself, left for later
+            app.active_popup = ActivePopup::None;
+            assert_eq!(
+                app.setting_mut(AUTO_LOGIN_LABEL).unwrap().kind,
+                SettingKind::Bool(true)
+            );
+            select(&mut app, AUTO_LOGIN_LABEL);
+            handle_settings_enter(&mut app);
+            assert!(matches!(
+                app.outbox.as_slice(),
+                [Command::SetAutoLogin(false)]
+            ));
+        }
+    }
+
+    /// Test that during an unlock wait Enter on the data step of the
+    /// Enhanced prompt sends nothing, keeps both passwords typed and the
+    /// prompt open, and shows the wait in it; without a wait it sends
+    #[test]
+    fn test_enhanced_unlock_waits_in_prompt() {
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        for c in "auth pw".chars() {
+            press_both(&mut app, KeyCode::Char(c));
+        }
+        press_both(&mut app, KeyCode::Enter);
+        for c in "data pw".chars() {
+            press_both(&mut app, KeyCode::Char(c));
+        }
+        // another client's wrong guesses start a wait meanwhile
+        let waiting = Status {
+            unlock_wait_secs: 30,
+            ..locked_enhanced()
+        };
+        handle_link_event(&mut app, status_event(waiting));
+        app.outbox.clear();
+
+        press_both(&mut app, KeyCode::Enter);
+        assert!(unlocks_both(&app).is_empty());
+        assert_eq!(app.active_popup, ActivePopup::UnlockBoth(JoinStep::Data));
+        assert_eq!(app.join_auth.as_slice(), b"auth pw");
+        assert_eq!(app.input_buf.as_str(), "data pw");
+        assert!(screen(&mut app).contains("Too many wrong passwords: wait 30 s."));
+
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        assert!(!screen(&mut app).contains("wait 30 s."));
+        press_both(&mut app, KeyCode::Enter);
+        assert_eq!(
+            unlocks_both(&app),
+            [(b"auth pw".as_slice(), b"data pw".as_slice())]
+        );
+        assert_eq!(app.active_popup, ActivePopup::None);
+    }
+
+    /// Test that during an unlock wait Enter in the one-password prompt
+    /// sends nothing, keeps the password typed and shows the wait
+    #[test]
+    fn test_unlock_waits_in_prompt() {
+        let mut app = App::new();
+        handle_link_event(&mut app, locked_with_wait(0));
+        assert_eq!(app.active_popup, ActivePopup::Unlock);
+        for c in "data pw".chars() {
+            handle_unlock_input(&mut app, KeyCode::Char(c));
+        }
+        handle_link_event(&mut app, locked_with_wait(12));
+        app.outbox.clear();
+
+        handle_unlock_input(&mut app, KeyCode::Enter);
+        assert!(unlocks(&app).is_empty());
+        assert_eq!(app.active_popup, ActivePopup::Unlock);
+        assert_eq!(app.input_buf.as_str(), "data pw");
+        assert!(screen(&mut app).contains("Too many wrong passwords: wait 12 s."));
+
+        handle_link_event(&mut app, locked_with_wait(0));
+        handle_unlock_input(&mut app, KeyCode::Enter);
+        assert_eq!(unlocks(&app), [b"data pw".as_slice()]);
+    }
+
+    /// Confirms Enhanced on with automatic login on (two commands queued).
+    fn confirm_enhanced_with_auto_login() -> App {
         let mut app = App::new();
         handle_link_event(
             &mut app,
             status_event(Status {
-                enhanced: true,
                 auto_login: true,
                 ..unlocked_saved()
             }),
         );
-        assert_eq!(
-            app.setting_mut(AUTO_LOGIN_LABEL).unwrap().kind,
-            SettingKind::Bool(true)
-        );
-        select(&mut app, AUTO_LOGIN_LABEL);
+        select(&mut app, ENHANCED_LABEL);
         handle_settings_enter(&mut app);
-        assert!(matches!(
-            app.outbox.as_slice(),
-            [Command::SetAutoLogin(false)]
-        ));
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
+        app.outbox.clear();
+        app
+    }
+
+    /// Test that automatic login going off while Enhanced security then
+    /// fails is told in the Enhanced popup (opened again), not only the
+    /// log; a lost answer says it isn't known yet and goes away once the
+    /// daemon reports Enhanced on; nothing is put back in the keychain
+    #[test]
+    fn test_enhanced_half_done_reported() {
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::AutoLoginSet {
+                on: false,
+                result: Ok(()),
+            },
+        );
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedSet {
+                on: true,
+                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            },
+        );
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        let shown = screen(&mut app);
+        assert!(shown.contains("Automatic login is off now, but Enhanced"));
+        assert!(shown.contains("security stayed off"));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.contains("Enhanced security stayed off"))
+        );
+        // never a "turn it back on"
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|c| matches!(c, Command::SetAutoLogin(true)))
+        );
+        // the next refresh (still off) keeps it; n closes it
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('n'), true);
+        assert_eq!(app.active_popup, ActivePopup::None);
+        assert_eq!(app.enhanced_notice, None);
+
+        // a lost answer: not known yet, gone once the daemon says it is on
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::AutoLoginSet {
+                on: false,
+                result: Ok(()),
+            },
+        );
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedSet {
+                on: true,
+                result: Err(IpcErrors::Timeout),
+            },
+        );
+        assert!(screen(&mut app).contains("isn't known yet"));
+        handle_link_event(
+            &mut app,
+            status_event(Status {
+                enhanced: true,
+                ..unlocked_saved()
+            }),
+        );
+        assert_eq!(app.active_popup, ActivePopup::None);
+        assert_eq!(app.enhanced_notice, None);
+    }
+
+    /// Test that the Enhanced notice never covers another popup (a typed
+    /// address is kept): it opens on the next refresh once that one closed
+    #[test]
+    fn test_enhanced_notice_waits_for_other_popup() {
+        let mut app = confirm_enhanced_with_auto_login();
+        app.active_popup = ActivePopup::DeviceAddress;
+        push_input(&mut app, '1');
+        handle_link_event(
+            &mut app,
+            LinkEvent::AutoLoginSet {
+                on: false,
+                result: Ok(()),
+            },
+        );
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedSet {
+                on: true,
+                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            },
+        );
+        assert_eq!(app.active_popup, ActivePopup::DeviceAddress);
+        assert_eq!(app.input_buf.as_str(), "1");
+
+        handle_address_input(&mut app, KeyCode::Esc);
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        assert!(screen(&mut app).contains("security stayed off"));
+    }
+
+    /// Test that the Enhanced notice is not shown when automatic login
+    /// stayed on (its own error says so) or when Enhanced came on
+    #[test]
+    fn test_enhanced_notice_only_when_half_done() {
+        for (auto_off, enhanced) in [
+            (
+                Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+                Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            ),
+            (Ok(()), Ok(())),
+        ] {
+            let mut app = confirm_enhanced_with_auto_login();
+            handle_link_event(
+                &mut app,
+                LinkEvent::AutoLoginSet {
+                    on: false,
+                    result: auto_off,
+                },
+            );
+            handle_link_event(
+                &mut app,
+                LinkEvent::EnhancedSet {
+                    on: true,
+                    result: enhanced,
+                },
+            );
+            assert_eq!(app.enhanced_notice, None);
+            assert_eq!(app.active_popup, ActivePopup::None);
+        }
     }
 
     /// One key to the Enhanced unlock prompt at the step it shows.
@@ -2451,24 +2687,40 @@ mod tests {
                 .collect()
         };
 
-        for (popup, text, keys) in [
+        for (popup, notice, text, keys) in [
             (
                 ActivePopup::ConfirmEnhanced(true),
-                "Both passwords at every start. The auth key is never saved, so someone who learns your data password still can't add a device to your group.",
+                None,
+                "Protects this device's vault: it opens only with both passwords, at every start. The auth key is no longer saved in it. An older Standard copy of the vault (a backup) still opens with the data password alone and gives the group's auth key (a new device still needs approval to pair). If such copies exist, change the auth password after.",
                 "y: yes   Esc/n: cancel",
             ),
             (
                 ActivePopup::ConfirmEnhanced(false),
-                "The auth key is saved in the vault again: the data password alone then unlocks this device, and can add a device to your group.",
+                None,
+                "The auth key is saved in this device's vault again: the data password alone then opens it and gives the group's auth key.",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(HALF_DONE_NOTICE),
+                "Automatic login is off now, but Enhanced security stayed off (see the log). y: try again.",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(UNKNOWN_DONE_NOTICE),
+                "Automatic login is off now. Whether Enhanced security came on isn't known yet: see Settings.",
                 "y: yes   Esc/n: cancel",
             ),
             (
                 ActivePopup::VaultOutdated,
+                None,
                 "The saved keys are from an older CesaConn version and can't be opened by this one.",
                 "Enter / Esc: close",
             ),
             (
                 ActivePopup::UnlockBoth(JoinStep::Auth),
+                None,
                 "Enhanced security: both passwords unlock them.",
                 "Enter: next    Esc: later (Settings > Data key)",
             ),
@@ -2476,6 +2728,7 @@ mod tests {
             for width in [60u16, 80, 120] {
                 let mut app = App::new();
                 app.active_popup = popup.clone();
+                app.enhanced_notice = notice;
                 let rows = rows_at(&mut app, width);
                 let all = rows.join(" ");
                 let words: Vec<&str> = all.split_whitespace().collect();

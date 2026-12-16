@@ -79,11 +79,12 @@ supported yet, see `docs/design/daemon.md`):
   on the OS: after a restart the UI asks for the data password right away
   (or turn on the optional automatic login through the OS keychain, macOS);
 - **Enhanced security** (recommended, off by default): Settings > Enhanced
-  security. Both passwords at every start, and the auth key is never saved,
-  so someone who learns your data password still can't add a device to
-  your group. It can't be on together with automatic login. If older
-  copies of the vault may exist (backups, disk images), change the auth
-  password afterwards: those copies still hold the old auth key;
+  security. Both passwords at every start, and the auth key is no longer
+  saved in this device's vault. It can't be on together with automatic
+  login. An older Standard copy of the vault (a backup, a disk image) still
+  opens with the data password alone and gives the group's auth key (a new
+  device still needs your approval to pair): if such copies may exist,
+  change the auth password afterwards;
 - two of your devices find each other on the local network, authenticate
   (SPAKE2 + post-quantum hybrid key exchange + Noise) and pair once after
   you compare an 8-emoji code on both screens;

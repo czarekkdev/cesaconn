@@ -78,6 +78,14 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             show_pairing(app, pairing);
             close_stale_key_editor(app, &status);
             ask_unlock(app, &status);
+            if status.enhanced && app.enhanced_notice.is_some() {
+                // it came on after all (a late answer): nothing to report
+                app.enhanced_notice = None;
+                if app.active_popup == ActivePopup::ConfirmEnhanced(true) {
+                    app.active_popup = ActivePopup::None;
+                }
+            }
+            show_enhanced_notice(app);
             app.daemon = DaemonState::Up(status);
         }
         LinkEvent::Refreshed(Err(e)) => {
@@ -159,6 +167,11 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             app.request_refresh();
         }
         LinkEvent::AutoLoginSet { on, result } => {
+            if !on && app.enhanced_steps == EnhancedOnSteps::AwaitAutoLoginOff {
+                app.enhanced_steps = EnhancedOnSteps::AwaitEnhanced {
+                    auto_login_off: result.is_ok(),
+                };
+            }
             match (on, result) {
                 (true, Ok(())) => {
                     app.push_log("[ WARN] Automatic login on: the data key is in the OS keychain")
@@ -176,6 +189,16 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             app.request_refresh();
         }
         LinkEvent::EnhancedSet { on, result } => {
+            let steps = std::mem::replace(&mut app.enhanced_steps, EnhancedOnSteps::Idle);
+            if on
+                && steps
+                    == (EnhancedOnSteps::AwaitEnhanced {
+                        auto_login_off: true,
+                    })
+                && let Err(e) = &result
+            {
+                report_half_enhanced(app, e);
+            }
             match (on, result) {
                 (true, Ok(())) => app.push_log(
                     "[ INFO] Enhanced security on: both passwords at every start, the auth key is no longer stored",
@@ -307,6 +330,46 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             app.daemon = DaemonState::NoLink;
             show_pairing(app, None);
         }
+    }
+}
+
+/// Automatic login went off, then the daemon refused Enhanced security.
+pub(super) const HALF_DONE_NOTICE: &[&str] = &[
+    "  Automatic login is off now, but Enhanced",
+    "  security stayed off (see the log). y: try again.",
+];
+
+/// Automatic login went off, then Enhanced security's answer was lost.
+pub(super) const UNKNOWN_DONE_NOTICE: &[&str] = &[
+    "  Automatic login is off now. Whether Enhanced",
+    "  security came on isn't known yet: see Settings.",
+];
+
+/// Automatic login went off for Enhanced security, which then failed:
+/// said in the log and in the Enhanced popup (opened again for it).
+pub(super) fn report_half_enhanced(app: &mut App, e: &IpcErrors) {
+    // a daemon answer (or no connection at all) means it stayed off; a
+    // lost answer may still turn it on, so the key is never put back
+    let stayed_off = matches!(e, IpcErrors::Daemon(_) | IpcErrors::FailedToConnect);
+    if stayed_off {
+        app.push_log(
+            "[ERROR] Automatic login is off now, but Enhanced security stayed off: turn it on again (Settings > Enhanced security)",
+        );
+        app.enhanced_notice = Some(HALF_DONE_NOTICE);
+    } else {
+        app.push_log(
+            "[ WARN] Automatic login is off now; whether Enhanced security came on isn't known yet: see Settings",
+        );
+        app.enhanced_notice = Some(UNKNOWN_DONE_NOTICE);
+    }
+    show_enhanced_notice(app);
+}
+
+/// Opens the Enhanced popup for a pending notice, never over another
+/// popup (it waits for the next refresh).
+pub(super) fn show_enhanced_notice(app: &mut App) {
+    if app.enhanced_notice.is_some() && app.active_popup == ActivePopup::None {
+        app.active_popup = ActivePopup::ConfirmEnhanced(true);
     }
 }
 

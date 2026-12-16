@@ -17,7 +17,7 @@ stateDiagram-v2
     Partial --> RamOnly: second key set, no storage or the save failed
     RamOnly --> Open: next successful key change creates the vault
     Locked --> Open: Unlock(pw2), UnlockBoth(pw1, pw2) in Enhanced mode, or automatic login (Standard only)
-    Locked --> Locked: wrong password (delay after 5 failures)
+    Locked --> Locked: wrong password (delay after 5 failures), SetAutoLogin(off)
     Open --> Open: SetAuth / SetData (re-seal) / SetAutoLogin / SetEnhanced / SetClipboard
     Open --> Fresh: ResetDevice
     Locked --> Fresh: ResetDevice
@@ -40,11 +40,11 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    u["Unlock(pw2) / UnlockBoth(pw1, pw2)"] --> old{"outdated<br/>vault?"}
-    old -- yes --> outdated["VaultOutdated at once<br/>(no Argon2, not counted; only a reset helps)"]
-    old -- no --> wait{"inside the<br/>delay?"}
+    u["Unlock(pw2) / UnlockBoth(pw1, pw2)"] --> wait{"inside the<br/>delay?"}
     wait -- yes --> delayed["UnlockDelayed at once<br/>(no file read, no Argon2, not counted)"]
-    wait -- no --> mode{"request fits the<br/>header's mode?"}
+    wait -- no --> old{"the file read now<br/>is of an older version?"}
+    old -- yes --> outdated["VaultOutdated (status: outdated)<br/>(no Argon2, not counted; only a reset helps)"]
+    old -- no --> mode{"request fits the<br/>header's mode?"}
     mode -- no --> wrongreq["Unlock on Enhanced: NeedsBothPasswords<br/>UnlockBoth on Standard: BadRequest<br/>(no Argon2, not counted)"]
     mode -- yes --> derive["d_key = Argon2id(pw2, d_salt)<br/>Enhanced: also a_key = Argon2id(pw1, a_salt)<br/>Standard: KEK = HKDF(d_key, storage salt)<br/>Enhanced: KEK = HKDF(Argon2id(d_key || a_key))"]
     derive --> open{"DEK unwraps?"}

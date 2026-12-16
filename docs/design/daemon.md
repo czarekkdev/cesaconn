@@ -291,8 +291,8 @@ stateDiagram-v2
     Partial --> RamOnly: second key set, but no storage or the file write failed
     RamOnly --> Open: next successful key change creates the vault
     Locked --> Open: Unlock(pw2), UnlockBoth(pw1, pw2) (Enhanced) or automatic login
-    Locked --> Locked: wrong password (delay after 5 failures)
-    Locked --> Fresh: ResetDevice (also the only way out of an outdated vault)
+    Locked --> Locked: wrong password (delay after 5 failures), SetAutoLogin(off)
+    Locked --> Fresh: ResetDevice (also the way out of an outdated vault)
     Open --> Open: SetAuth / SetData (re-seal) / SetAutoLogin / SetEnhanced
     Open --> [*]: Ctrl-C (RAM wiped)
     Locked --> [*]: Ctrl-C
@@ -327,16 +327,20 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
 4. `start()`: no vault file -> Fresh. A vault file (even an unreadable one) ->
    Locked; its header (read without any key) says the mode, so `Status`
    tells the UI which passwords to ask for. A vault of an older version
-   (the salts were in the keychain) -> Locked and `vault_outdated`: every
-   unlock answers `VaultOutdated`, only a reset helps (no migration, his
-   decision: the app is still in testing). Then, in Standard mode only, if
-   the keychain has a `data-key` item, try automatic login:
+   (the salts were in the keychain) -> Locked and `vault_outdated`: unlocks
+   answer `VaultOutdated` while the file stays that way, only a reset helps
+   (no migration, his decision: the app is still in testing). Then, in
+   Standard mode only, if the keychain has a `data-key` item, try automatic
+   login:
    - wrong size: stay locked, warn;
    - it no longer opens the vault: delete it from the keychain, stay locked;
    - success: Open.
-   In Enhanced mode a `data-key` item is a leftover: it is deleted unused
-   (if the keychain refuses, it stays unused and `Status` shows automatic
-   login on, so the user sees it and can turn it off after unlocking).
+   In Enhanced mode a `data-key` item is a leftover: it is deleted unused,
+   without reading it first, so a keychain that refuses reads can't hide
+   one (deleting a missing item is not an error). If the keychain refuses
+   the delete, `Status` shows automatic login on, so the user sees it and
+   can turn it off (also while locked, 6.6) once the keychain works; an
+   error is logged. Without a keychain backend there is nothing to delete.
 5. Serve IPC until Ctrl-C.
 
 ### 6.3 First setup **[built]**
@@ -359,13 +363,18 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
 `Unlock(pw2)` in Standard mode, `UnlockBoth(pw1, pw2)` in Enhanced mode
 (only while Locked; otherwise `BadRequest` if open, `NotSaved` if there is
 no vault):
-1. an outdated vault: `VaultOutdated` at once; inside the unlock delay:
-   refused at once with `UnlockDelayed`; both before any file access or
-   Argon2, and not counted as another guess;
-2. read the vault's header (mode and salts). The wrong request for the
-   mode is refused before any Argon2 and not counted: `Unlock` on an
-   Enhanced vault is `NeedsBothPasswords`, `UnlockBoth` on a Standard one
-   `BadRequest`;
+1. inside the unlock delay: refused at once with `UnlockDelayed`, before
+   any file access or Argon2, and not counted as another guess (the TUI
+   doesn't even send it: Enter in either unlock prompt during a wait sends
+   nothing, the typed passwords stay and the prompt shows the wait in red);
+2. read the vault's header (mode and salts). `Status` follows this read:
+   its mode, and whether the file is of an older version, so a vault
+   restored or replaced since the start is judged by what is on disk now.
+   A file of an older version is `VaultOutdated` (and `vault_outdated`
+   set), a valid one clears it, even if the start saw an outdated one.
+   The wrong request for the mode is refused before any Argon2 and not
+   counted: `Unlock` on an Enhanced vault is `NeedsBothPasswords`,
+   `UnlockBoth` on a Standard one `BadRequest`;
 3. `d_key = Argon2id(pw2, d_salt)` (Enhanced: also `a_key = Argon2id(pw1,
    a_salt)`, both derived before anything is tried), `KEK = HKDF(...)`
    (Enhanced: over a third Argon2 of both keys, 8.3), open the vault. The
@@ -446,11 +455,16 @@ His decision: the change is allowed, and the mismatch is **shown as
 Opt-in, after this warning: *"Your data key will be stored in the OS keychain.
 Its security then depends on your operating system and account: anyone who can
 unlock your user session can use it. We can't vouch for that."* On: `d_key`
-goes into the keychain item `data-key`. Off: the item is deleted. Needs an
-open, saved vault (`Locked` / `NotSaved` otherwise), a keychain backend
+goes into the keychain item `data-key`. Off: the item is deleted. Turning
+it on needs an open, saved vault (`Locked` / `NotSaved` otherwise), a
+keychain backend
 (`StorageFailed` without one; the TUI shows the switch as not supported),
 and Standard mode: with Enhanced security on, turning it on is
 `AutoLoginConflict` (the TUI shows it as "off (not with Enhanced)").
+Turning it off needs no key, so it also works while locked or before the
+vault exists (a leftover the start couldn't delete, 6.2): it is shown as
+off only once the delete succeeded; a refused delete is `StorageFailed`
+and keeps it shown as on.
 
 The keychain is the only place a key can sit with no password typed: it is
 used for automatic login and for nothing else (his decision, 2026-11-26).
@@ -510,10 +524,20 @@ turning Enhanced on, change the auth password (on every device of the
 group) if older copies of the vault may exist.** The TUI's confirm popup
 says so.
 
-The TUI asks first in both directions: on says what it gives, off says
-that the data password alone then unlocks the device again and can add a
-device to the group. While the daemon would refuse (not saved, locked,
-unreachable) the popup says why in red and `y` does nothing.
+The TUI asks first in both directions. On says it protects this device's
+vault (both passwords open it, the auth key is no longer saved in it), with
+the caveat that an older Standard copy still opens with the data password
+alone and gives the group's auth key (pairing a new device still needs
+approval). Off says the data password alone then opens this device's vault
+and gives the group's auth key. While the daemon would refuse (not saved,
+locked, unreachable) the popup says why in red and `y` does nothing.
+
+Turning it on with automatic login on sends two requests (automatic login
+off, then Enhanced on), and the TUI tracks both answers: if automatic login
+went off but the daemon refused Enhanced security, the Enhanced popup opens
+again and says so in red (never over another popup). If the answer was
+lost, the popup says it isn't known yet, until a status shows Enhanced on.
+The key is never put back.
 
 A joined device starts in Standard mode like a new one; Enhanced is per
 device (the mode is not part of the group).
@@ -1782,7 +1806,9 @@ user can delete the files by hand, a reset reveals nothing and the IPC gates
 Order, under the change slot:
 1. the reset counter goes up, a running join is cancelled, networking stops
    (invite window, salt port, prompts);
-2. the vault file is deleted (directory fsynced). This is the decisive step:
+2. the vault file is deleted (directory fsynced, also when the file is
+   already gone, so a reset retried after a failed sync is made durable;
+   a failed directory sync only logs). This is the decisive step:
    without a vault the daemon starts fresh and ignores the keychain. If it
    fails, nothing else changed (`StorageFailed`, networking follows the
    unchanged state again);
@@ -1820,7 +1846,8 @@ it started with and refuses after a reset.
   damaged file never looks like a typo.
 - Warnings that must be loud: IPC signature check disabled, RAM-only storage,
   keychain refused, automatic login turned off, Enhanced security turned
-  off, a vault of an older version, a leftover automatic-login key removed.
+  off, a vault of an older version, a leftover automatic-login key that
+  couldn't be removed.
 
 ---
 
@@ -1833,9 +1860,17 @@ Tests (`cargo test --workspace --all-features`):
   header and nothing secret on disk, Enhanced security (on and off, a
   restart needing both passwords, one password alone refused without a
   count, a wrong auth or data password or the two swapped each counted,
-  password changes in Enhanced mode, the conflict with automatic login both
-  ways, a leftover automatic-login key removed unused), an outdated vault
-  (every unlock refused without a count, reset as the way out), damaged
+  password changes in Enhanced mode, a new DEK on every change of the KEK
+  (Enhanced auth and data, Standard data; the new pair reopens the vault,
+  a failed save keeps the old DEK), the conflict with automatic login both
+  ways, a leftover automatic-login key removed unused and unread (a
+  keychain refusing it leaves automatic login shown as on, turned off
+  while locked once it works)), an unlock opening the one file it read
+  (paused right after the read by a test-only signal, bounded, for both
+  unlock requests), an outdated vault
+  (every unlock refused without a count, reset as the way out, judged
+  from the file each unlock reads: a valid vault restored over it
+  unlocks, an outdated one put over a valid one is `VaultOutdated`), damaged
   vault, unlock delay and counter, unlocks
   inside the delay refused at once (also the 60 s delay over a real socket,
   within the IPC deadline), minimum
@@ -1895,8 +1930,11 @@ Tests (`cargo test --workspace --all-features`):
   `a_key` never in an Enhanced file), a failed directory fsync after the
   rename counts as saved, contents
   that don't fit the mode refused both ways, the wrap bound to the header,
+  the data layer bound to the header on its own (the original ciphertext
+  under another header with a valid wrap of the same DEK is refused),
   padding, tampering (every byte, the salts and the mode included), sizes,
-  atomic writes, deletion, directory checks;
+  atomic writes, deletion (the directory synced even when the file is
+  already gone), directory checks;
 - TUI: the Enhanced switch (recommended while off, asks both ways, shows
   only the daemon's value, turns automatic login off first, says in the
   popup why the daemon would refuse), automatic login shown as excluded or
@@ -1907,7 +1945,12 @@ Tests (`cargo test --workspace --all-features`):
   automatic login off sent first even when the status still says off
   (and not at all without a keychain), keys that couldn't be saved told
   apart from passwords not set yet, a 200-character password on one line
-  in the unlock prompts (help visible, cursor inside the popup).
+  in the unlock prompts (help visible, cursor inside the popup), Enter
+  during an unlock wait keeping both prompts open with the typed passwords
+  and the wait shown, a half-done Enhanced switch (automatic login off,
+  Enhanced refused or unanswered) reported in the popup, never over another
+  popup and cleared once Enhanced shows on, automatic login turned off
+  while an Enhanced vault is locked.
 
 Every new protection gets a test that fails without it.
 

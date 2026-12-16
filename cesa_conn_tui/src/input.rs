@@ -321,8 +321,8 @@ pub(super) fn open_unlock_both(app: &mut App) {
 }
 
 /// The Enhanced unlock prompt: the auth password, Enter, the data
-/// password, Enter sends both exactly as typed; Esc leaves it for later
-/// and wipes both.
+/// password, Enter sends both exactly as typed (during a wait both stay
+/// typed and nothing is sent); Esc leaves it for later and wipes both.
 pub(super) fn handle_unlock_both_input(app: &mut App, code: KeyCode, step: JoinStep) {
     match code {
         KeyCode::Esc => {
@@ -339,6 +339,11 @@ pub(super) fn handle_unlock_both_input(app: &mut App, code: KeyCode, step: JoinS
                 app.join_auth.extend_from_slice(app.input_buf.as_bytes());
                 clear_input(app);
                 app.active_popup = ActivePopup::UnlockBoth(JoinStep::Data);
+            }
+            JoinStep::Data if unlock_wait(app) > 0 => {
+                // the daemon would refuse it unread: both stay typed, the
+                // popup shows the wait
+                log_unlock_wait(app);
             }
             JoinStep::Data => {
                 app.outbox.push(Command::UnlockBoth(JoinPasswords {
@@ -431,10 +436,13 @@ pub(super) fn handle_confirm_enhanced_input(app: &mut App, code: KeyCode, on: bo
     match code {
         KeyCode::Char('y') | KeyCode::Char('Y') if enhanced_blocker(app).is_some() => {}
         KeyCode::Char('y') | KeyCode::Char('Y') => {
+            app.enhanced_steps = EnhancedOnSteps::Idle;
             if on && keychain_here(app) {
                 // sent in order by the one link worker, so it also wins over
                 // a "turn automatic login on" still on its way
                 app.outbox.push(Command::SetAutoLogin(false));
+                // both answers together say what changed
+                app.enhanced_steps = EnhancedOnSteps::AwaitAutoLoginOff;
             }
             app.outbox.push(Command::SetEnhanced(on));
             app.push_log(if on {
@@ -442,17 +450,20 @@ pub(super) fn handle_confirm_enhanced_input(app: &mut App, code: KeyCode, on: bo
             } else {
                 "[ WARN] Turning Enhanced security off: the auth key goes back into the vault"
             });
+            app.enhanced_notice = None;
             app.active_popup = ActivePopup::None;
         }
         KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            app.enhanced_notice = None;
             app.active_popup = ActivePopup::None;
         }
         _ => {}
     }
 }
 
-/// The unlock prompt: Enter sends the data password exactly as typed, Esc
-/// leaves it for later (Settings > Data key). The input is wiped either way.
+/// The unlock prompt: Enter sends the data password exactly as typed
+/// (during a wait it stays typed and nothing is sent), Esc leaves it for
+/// later (Settings > Data key). The input is wiped once it is sent or left.
 pub(super) fn handle_unlock_input(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Esc => {
@@ -461,6 +472,11 @@ pub(super) fn handle_unlock_input(app: &mut App, code: KeyCode) {
             app.push_log("[ INFO] Unlock later: Settings > Data key");
         }
         KeyCode::Enter if app.input_buf.is_empty() => {}
+        KeyCode::Enter if unlock_wait(app) > 0 => {
+            // the daemon would refuse it unread: kept typed, the popup
+            // shows the wait
+            log_unlock_wait(app);
+        }
         KeyCode::Enter => {
             app.outbox.push(Command::Unlock(PasswordUpdate {
                 password: Zeroizing::new(app.input_buf.as_bytes().to_vec()),

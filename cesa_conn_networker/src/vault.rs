@@ -574,10 +574,10 @@ pub fn data_dir() -> Result<PathBuf, VaultErrors> {
 
 /// Creates `dir` with `0700` if missing (parents as needed) and checks it is
 /// private: a directory someone else made or opened up is refused. Every
-/// directory created here has its parent fsynced, so a vault written into
-/// it right after can't vanish with its directory in a power cut; a failed
-/// sync is an error (nothing is stored yet). An existing `dir` is only
-/// checked.
+/// directory of ours on the path has its parent fsynced on every call (see
+/// [`prepare_dir_with`]), so a vault written into it right after can't
+/// vanish with its directory in a power cut; a failed sync is an error
+/// (nothing is stored yet).
 pub fn prepare_dir(dir: &Path) -> Result<PathBuf, VaultErrors> {
     prepare_dir_with(dir, sync_dir)
 }
@@ -732,18 +732,31 @@ fn after_replace(dir_sync: std::io::Result<()>) -> Result<(), VaultErrors> {
 }
 
 /// Deletes the vault file (a device reset); a missing file is not an error.
-/// The directory is fsynced, so the deletion survives a crash.
+/// The directory is fsynced either way (a failed sync only logs, see
+/// [`after_replace`]), so the deletion survives a crash, also when an
+/// earlier reset removed the file but failed before its sync.
 pub fn delete_file(path: &Path) -> Result<(), VaultErrors> {
+    delete_file_with(path, |dir| {
+        std::fs::File::open(dir).and_then(|d| d.sync_all())
+    })
+}
+
+/// [`delete_file`] with the directory fsync passed in (tests record it).
+fn delete_file_with(
+    path: &Path,
+    sync: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), VaultErrors> {
     let dir = path.parent().ok_or(VaultErrors::Io)?;
     check_private_dir(dir).map_err(|_| VaultErrors::InsecureDirectory)?;
 
     match std::fs::remove_file(path) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // already gone, maybe by a reset whose sync never ran: sync anyway
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(VaultErrors::Io),
     }
 
-    after_replace(std::fs::File::open(dir).and_then(|d| d.sync_all()))
+    after_replace(sync(dir))
 }
 
 #[cfg(test)]
@@ -1204,6 +1217,41 @@ mod tests {
         assert!(decrypt_with_aad(&kek, wrapped, nonce, &aad(head, WRAP_LABEL)).is_err());
     }
 
+    /// Test that the data layer is bound to the header on its own: the
+    /// original data ciphertext under another parseable header, with a
+    /// valid wrap of the same DEK for that header, is refused as corrupt,
+    /// while the same splice under the unchanged header opens
+    #[test]
+    fn test_data_layer_bound_to_header() {
+        let kek = [3u8; 32];
+        let original = header(Mode::Standard);
+        let dek = generate_dek().unwrap();
+        let wrapped = wrap_dek(&original, &kek, &dek).unwrap();
+        let file = seal(&original, &wrapped, &dek, &contents(b"cfg")).unwrap();
+        let data = &file[HEADER_LEN + WRAP_LEN..];
+
+        // header || a fresh valid wrap of the DEK for it || the original data
+        let splice = |head: &Header| {
+            let wrap = wrap_dek(head, &kek, &dek).unwrap();
+            [head.to_bytes().as_slice(), &wrap.0, data].concat()
+        };
+
+        // control: unchanged header, so the splice itself is sound
+        let same = open(&kek, &splice(&original)).unwrap();
+        assert_eq!(same.contents.config.as_slice(), b"cfg");
+
+        // other salts: the wrap opens, so only the data layer can refuse
+        let mut other_d_salt = header(Mode::Standard);
+        other_d_salt.d_salt = Zeroizing::new([0x77; 32]);
+        let mut other_storage_salt = header(Mode::Standard);
+        other_storage_salt.storage_salt = Zeroizing::new([0x66; 32]);
+        for other in [other_d_salt, other_storage_salt] {
+            let spliced = splice(&other);
+            assert!(read_header(&spliced).is_ok());
+            assert_eq!(open(&kek, &spliced).err(), Some(VaultErrors::Corrupt));
+        }
+    }
+
     /// Test that oversized config is refused instead of written
     #[test]
     fn test_config_limit() {
@@ -1242,6 +1290,37 @@ mod tests {
         assert_eq!(delete_file(&path), Ok(()));
         assert_eq!(read_file(&path), Ok(None));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// Test that a reset fsyncs the directory also when the file is already
+    /// gone (a retried reset whose first sync never ran), and that a failed
+    /// sync still counts as deleted
+    #[test]
+    fn test_file_delete_syncs_when_missing() {
+        use std::cell::RefCell;
+
+        let dir = test_dir("delete-sync");
+        let path = vault_path(&dir);
+
+        let calls = RefCell::new(Vec::new());
+        let recording = |d: &Path| {
+            calls.borrow_mut().push(d.to_path_buf());
+            Ok(())
+        };
+        // nothing there: still synced
+        assert_eq!(delete_file_with(&path, recording), Ok(()));
+        assert_eq!(*calls.borrow(), std::slice::from_ref(&dir));
+
+        write_file_atomic(&path, b"secret").unwrap();
+        assert_eq!(delete_file_with(&path, recording), Ok(()));
+        assert_eq!(*calls.borrow(), [dir.clone(), dir.clone()]);
+        assert_eq!(read_file(&path), Ok(None));
+
+        // a failed sync only logs, missing file or not
+        let failing = |_: &Path| Err(std::io::Error::other("fsync failed"));
+        assert_eq!(delete_file_with(&path, failing), Ok(()));
+
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// Test the file side: atomic write is 0600, reads back, no temp left,

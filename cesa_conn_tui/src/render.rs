@@ -966,15 +966,18 @@ fn stars_in(app: &App, room: u16) -> String {
     fit_tail(&"*".repeat(app.input_buf.chars().count()), room)
 }
 
-/// The red reason line of an unlock prompt: why the last try failed (an
-/// empty line when it didn't).
+/// The red reason line of an unlock prompt: the wait while the daemon
+/// refuses unlocks, else why the last try failed (an empty line when
+/// nothing did).
 fn unlock_error_line(app: &App) -> Line<'static> {
-    match app.unlock_error {
-        Some(reason) => Line::from(Span::styled(
-            format!("  {reason}"),
-            Style::default().fg(Color::Red),
+    let red = Style::default().fg(Color::Red);
+    match (unlock_wait(app), app.unlock_error) {
+        (secs @ 1.., _) => Line::from(Span::styled(
+            format!("  Too many wrong passwords: wait {secs} s."),
+            red,
         )),
-        None => Line::from(""),
+        (_, Some(reason)) => Line::from(Span::styled(format!("  {reason}"), red)),
+        (_, None) => Line::from(""),
     }
 }
 
@@ -1041,16 +1044,25 @@ pub(super) fn render_confirm_enhanced_popup(frame: &mut Frame, area: Rect, on: b
             "  Turn Enhanced security on? (recommended)",
             Style::default().fg(Color::Green),
         )));
+        for text in app.enhanced_notice.unwrap_or_default() {
+            lines.push(Line::from(Span::styled(
+                *text,
+                Style::default().fg(Color::Red),
+            )));
+        }
         for text in [
-            "  Both passwords at every start. The auth key is never",
-            "  saved, so someone who learns your data password still",
-            "  can't add a device to your group.",
+            "  Protects this device's vault: it opens only with both",
+            "  passwords, at every start. The auth key is no longer",
+            "  saved in it.",
         ] {
             lines.push(Line::from(Span::styled(text, yellow)));
         }
         for text in [
-            "  Older copies of the vault (backups) keep the old auth",
-            "  key: if there are any, change the auth password after.",
+            "  An older Standard copy of the vault (a backup) still",
+            "  opens with the data password alone and gives the",
+            "  group's auth key (a new device still needs approval",
+            "  to pair). If such copies exist, change the auth",
+            "  password after.",
         ] {
             lines.push(Line::from(Span::styled(text, gray)));
         }
@@ -1066,9 +1078,9 @@ pub(super) fn render_confirm_enhanced_popup(frame: &mut Frame, area: Rect, on: b
             Style::default().fg(Color::Red),
         )));
         for text in [
-            "  The auth key is saved in the vault again: the data",
-            "  password alone then unlocks this device, and can add",
-            "  a device to your group.",
+            "  The auth key is saved in this device's vault again:",
+            "  the data password alone then opens it and gives the",
+            "  group's auth key.",
         ] {
             lines.push(Line::from(Span::styled(text, yellow)));
         }

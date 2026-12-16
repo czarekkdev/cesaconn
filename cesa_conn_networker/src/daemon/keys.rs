@@ -270,9 +270,10 @@ impl Daemon {
     /// The saved vault file and its header (its mode and salts), for an
     /// unlock: the keys are derived from this header and this same file is
     /// opened, so a file replaced meanwhile can't turn a right password into
-    /// a counted wrong one. Refused at once when the daemon isn't locked,
-    /// the vault is outdated, or the unlock delay runs (before any Argon2,
-    /// and not counted as another guess).
+    /// a counted wrong one. Refused at once when the daemon isn't locked or
+    /// the unlock delay runs (before any file access), and when this file
+    /// is of an older version (before any Argon2); none is counted as
+    /// another guess.
     async fn locked_file(&self) -> Result<(Header, Vec<u8>), DaemonError> {
         let Some(storage) = &self.storage else {
             return Err(DaemonError::NotSaved);
@@ -287,9 +288,6 @@ impl Daemon {
                     DaemonError::NotSaved
                 });
             }
-            if keys.outdated {
-                return Err(DaemonError::VaultOutdated);
-            }
 
             // too soon after wrong passwords: refused at once, before any
             // file access or Argon2, and not counted as another guess
@@ -303,18 +301,29 @@ impl Daemon {
             .await?
             .map_err(storage_error)?
             .ok_or(DaemonError::NotSaved)?;
-        let header = vault::read_header(&file).map_err(storage_error)?;
+        let header = vault::read_header(&file);
         #[cfg(test)]
         self.vault_read.notify_one();
 
-        // the status reports the mode of this same snapshot, so a UI told
-        // NeedsBothPasswords (or BadRequest) asks with the right prompt next
+        // the status reports the mode and version of this same snapshot, so
+        // a UI told NeedsBothPasswords (or BadRequest) asks with the right
+        // prompt next, and a vault restored or replaced since the start is
+        // judged by what is on disk now, not by what the start saw
         {
             let mut keys = self.keys.write().await;
             if keys.locked {
-                keys.locked_enhanced = header.mode == Mode::Enhanced;
+                keys.outdated = matches!(header, Err(VaultErrors::Outdated));
+                if let Ok(header) = &header {
+                    keys.locked_enhanced = header.mode == Mode::Enhanced;
+                } else if keys.outdated {
+                    keys.locked_enhanced = false;
+                }
             }
         }
+        let header = header.map_err(|e| match e {
+            VaultErrors::Outdated => DaemonError::VaultOutdated,
+            other => storage_error(other),
+        })?;
         Ok((header, file))
     }
 
@@ -477,11 +486,27 @@ impl Daemon {
     }
 
     /// Keeps `d_key` in the OS keychain (or removes it from there). Not in
-    /// Enhanced mode: it keeps no key anywhere.
+    /// Enhanced mode: it keeps no key anywhere. Turning it off needs no key,
+    /// so it also works while locked (a leftover found at start that
+    /// couldn't be removed then); it is shown as off only once the removal
+    /// is confirmed.
     pub(super) async fn set_auto_login(&self, on: bool) -> Result<(), DaemonError> {
         let Some(storage) = &self.storage else {
             return Err(DaemonError::NotSaved);
         };
+
+        if !on {
+            let store = storage.store.clone();
+            blocking(move || store.delete(Item::DataKey))
+                .await?
+                .map_err(|e| {
+                    error!(error = %e, "keychain refused the automatic-login change: automatic login stays on");
+                    DaemonError::StorageFailed
+                })?;
+            self.keys.write().await.auto_login = false;
+            info!("automatic login off: d_key removed from the OS keychain");
+            return Ok(());
+        }
 
         let d_key = {
             let keys = self.keys.read().await;
@@ -491,7 +516,7 @@ impl Daemon {
             let Some(open) = &keys.vault else {
                 return Err(DaemonError::NotSaved);
             };
-            if on && open.header.mode == Mode::Enhanced {
+            if open.header.mode == Mode::Enhanced {
                 return Err(DaemonError::AutoLoginConflict);
             }
             keys.d_key
@@ -501,25 +526,15 @@ impl Daemon {
         };
 
         let store = storage.store.clone();
-        let result = if on {
-            blocking(move || store.set(Item::DataKey, d_key.as_slice())).await?
-        } else {
-            drop(d_key);
-            blocking(move || store.delete(Item::DataKey)).await?
-        };
+        blocking(move || store.set(Item::DataKey, d_key.as_slice()))
+            .await?
+            .map_err(|e| {
+                error!(error = %e, "keychain refused the automatic-login change");
+                DaemonError::StorageFailed
+            })?;
 
-        result.map_err(|e| {
-            error!(error = %e, "keychain refused the automatic-login change");
-            DaemonError::StorageFailed
-        })?;
-
-        self.keys.write().await.auto_login = on;
-
-        if on {
-            warn!("automatic login on: d_key is in the OS keychain, its security rests on the OS");
-        } else {
-            info!("automatic login off: d_key removed from the OS keychain");
-        }
+        self.keys.write().await.auto_login = true;
+        warn!("automatic login on: d_key is in the OS keychain, its security rests on the OS");
 
         Ok(())
     }
