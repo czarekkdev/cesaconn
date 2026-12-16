@@ -320,9 +320,7 @@ impl Daemon {
         Ok((header, file))
     }
 
-    /// Opens the saved vault with the data password (Standard mode). Once
-    /// open, automatic login is shown as the keychain has it
-    /// ([`Daemon::refresh_auto_login`]).
+    /// Opens the saved vault with the data password (Standard mode).
     pub(super) async fn unlock(&self, update: PasswordUpdate) -> Result<(), DaemonError> {
         let (header, file) = self.locked_file().await?;
         if header.mode == Mode::Enhanced {
@@ -333,36 +331,7 @@ impl Daemon {
         let d_key = self.derive(update, header.d_salt.clone()).await?;
         let result = self.open_file(&file, DataKey::new(d_key), None).await;
         self.count_unlock(&result).await;
-        if result.is_ok() {
-            self.refresh_auto_login().await;
-        }
         result
-    }
-
-    /// After the data password opened a Standard vault, whatever the start
-    /// saw (it reads no key for an Enhanced or outdated file): shows
-    /// automatic login as on exactly when the keychain holds a key, so a
-    /// key kept from the user's earlier opt-in can't log in at the next
-    /// start while shown as off. Only reads: that key is the user's own
-    /// and stays. A keychain that can't answer leaves the shown state.
-    async fn refresh_auto_login(&self) {
-        let Some(storage) = &self.storage else {
-            return;
-        };
-
-        // only whether it exists leaves the task; the key is wiped there
-        let store = storage.store.clone();
-        let found = blocking(move || store.get(Item::DataKey).map(|key| key.is_some())).await;
-        match found {
-            Ok(Ok(exists)) => self.keys.write().await.auto_login = exists,
-            // no keychain on this platform: nothing to show
-            Ok(Err(KeychainErrors::Unsupported)) => {}
-            Ok(Err(e)) => warn!(
-                error = %e,
-                "keychain unavailable: can't check for an automatic-login key, shown as before"
-            ),
-            Err(_) => {}
-        }
     }
 
     /// Opens the saved vault with both passwords (Enhanced mode). Both are
@@ -855,13 +824,20 @@ impl Daemon {
         warn!("this device was reset: keys, vault and paired devices are gone");
 
         if let Some(storage) = &self.storage {
-            let store = storage.store.clone();
-            match blocking(move || store.delete(Item::DataKey)).await {
-                // nothing can be in a keychain this platform doesn't have
-                Ok(Ok(()) | Err(KeychainErrors::Unsupported)) => {}
-                _ => {
-                    error!("removing the automatic-login key failed: reset again to remove it");
-                    return Err(DaemonError::StorageFailed);
+            // the salts an older version kept go too: with them an old vault
+            // backup would still open here in an older build
+            for item in [Item::DataKey, Item::LegacySalts] {
+                let store = storage.store.clone();
+                match blocking(move || store.delete(item)).await {
+                    // nothing can be in a keychain this platform doesn't have
+                    Ok(Ok(()) | Err(KeychainErrors::Unsupported)) => {}
+                    _ => {
+                        error!(
+                            account = item.account(),
+                            "removing a keychain item failed: reset again to remove it"
+                        );
+                        return Err(DaemonError::StorageFailed);
+                    }
                 }
             }
         }

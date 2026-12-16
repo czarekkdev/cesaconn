@@ -135,8 +135,9 @@ have, the devices that still use the old one show "incorrect password".
 
 Updating from a version before the vault kept its own salts: the old saved
 keys can't be opened (the TUI says so). Reset the device (below) and join
-your group again; on macOS also remove the old keychain item once:
-`security delete-generic-password -s dev.czarekk.cesaconn -a salts`.
+your group again; the reset also removes the old keychain item (macOS)
+that held the salts. If you have a backup of the vault made by the new
+version, restoring it unlocks without a reset.
 Joining needs a device that is already in the group, so update one device
 first, reset it and set both passwords again (that starts a new group with
 new salts), then reset each other device and join it to that one, pairing

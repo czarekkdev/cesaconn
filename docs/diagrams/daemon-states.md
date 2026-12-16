@@ -16,7 +16,7 @@ stateDiagram-v2
     Partial --> Open: second key set, vault created
     Partial --> RamOnly: second key set, no storage or the save failed
     RamOnly --> Open: next successful key change creates the vault
-    Locked --> Open: Unlock(pw2), UnlockBoth(pw1, pw2) in Enhanced mode (then a leftover automatic-login key is removed), or automatic login (Standard only)
+    Locked --> Open: Unlock(pw2), UnlockBoth(pw1, pw2) in Enhanced mode (then removing a leftover automatic-login key is tried; refused: it stays, shown as on), or automatic login (Standard only)
     Locked --> Locked: wrong password (delay after 5 failures), SetAutoLogin(off), Status rechecking an outdated file (a restored valid vault can be unlocked)
     Open --> Open: SetAuth / SetData (re-seal) / SetAutoLogin / SetEnhanced / SetClipboard
     Open --> Fresh: ResetDevice

@@ -76,6 +76,14 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             app.peers = peers;
             app.clamp_peer_selection();
             show_pairing(app, pairing);
+            if status.auto_login {
+                app.auto_login_on_sent = false;
+            }
+            let was_outdated =
+                matches!(&app.daemon, DaemonState::Up(s) if s.locked && s.vault_outdated);
+            if was_outdated && status.locked && !status.vault_outdated {
+                follow_restored_vault(app);
+            }
             close_stale_key_editor(app, &status);
             ask_unlock(app, &status);
             settle_enhanced_on(app, &status);
@@ -132,9 +140,11 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
 
             app.request_refresh();
         }
-        LinkEvent::Unlocked(result) => {
+        LinkEvent::Unlocked { both, result } => {
+            // by the request sent, not by the last status (a failed refresh
+            // in between says nothing about the mode)
             app.unlock_error = match &result {
-                Err(IpcErrors::Daemon(DaemonError::WrongPassword)) if is_enhanced(app) => {
+                Err(IpcErrors::Daemon(DaemonError::WrongPassword)) if both => {
                     Some("Wrong password (auth or data).")
                 }
                 Err(IpcErrors::Daemon(DaemonError::WrongPassword)) => Some("Wrong data password."),
@@ -146,7 +156,7 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             match result {
                 Ok(()) => app.push_log("[ INFO] Saved keys unlocked"),
                 Err(IpcErrors::Daemon(DaemonError::WrongPassword)) => {
-                    app.push_log(if is_enhanced(app) {
+                    app.push_log(if both {
                         "[ERROR] Wrong password: the auth or the data password is wrong (which one isn't shown)"
                     } else {
                         "[ERROR] Wrong data password"
@@ -171,6 +181,11 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
         }
         LinkEvent::AutoLoginSet { on, result } => {
             log_auto_login(app, on, &result);
+            // refused, or turned off since: nothing on its way any more (a
+            // success is waited for in the status)
+            if !on || result.is_err() {
+                app.auto_login_on_sent = false;
+            }
             app.request_refresh();
         }
         LinkEvent::EnhancedSet { on, result } => {
@@ -290,9 +305,16 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
         }
         LinkEvent::DeviceReset(result) => {
             match result {
-                Ok(()) => app.push_log(
-                    "[ INFO] Device reset: no keys, no paired devices. n on Devices joins a group",
-                ),
+                Ok(()) => {
+                    app.push_log(
+                        "[ INFO] Device reset: no keys, no paired devices. n on Devices joins a group",
+                    );
+                    // whatever an Enhanced attempt left is about a vault
+                    // that is gone now
+                    app.enhanced_unsettled = false;
+                    app.enhanced_notice = None;
+                    app.auto_login_on_sent = false;
+                }
                 Err(e) => app.push_log(format!(
                     "[ERROR] Reset incomplete: {e}. Run it again (see the daemon log)"
                 )),
@@ -377,6 +399,14 @@ pub(super) fn answer_lost(e: &IpcErrors) -> bool {
 pub(super) const HALF_DONE_NOTICE: &[&str] = &[
     "  Automatic login is off now, but Enhanced",
     "  security stayed off (see the log). y: try again.",
+];
+
+/// Both answers of "Enhanced on" were lost and a status shows both
+/// switches off: said as the current settings, not as a failure (the
+/// change may still be running).
+pub(super) const NOW_OFF_NOTICE: &[&str] = &[
+    "  No answer: right now automatic login and",
+    "  Enhanced security both show off. y: try again.",
 ];
 
 /// Automatic login went off, then Enhanced security's answer was lost.
@@ -499,12 +529,31 @@ fn settle_enhanced_on(app: &mut App, status: &Status) {
     if status.enhanced {
         app.enhanced_unsettled = false;
     } else if !status.auto_login {
+        // a snapshot only: the change may still be running, so the current
+        // settings are said, not that the attempt failed (Enhanced coming
+        // on later closes the notice)
         app.enhanced_unsettled = false;
-        log_half_done(app);
+        app.push_log(
+            "[ WARN] No answer from the daemon: automatic login and Enhanced security both show off right now (Settings > Enhanced security to try again)",
+        );
         app.enhanced_notice = Some(EnhancedNotice {
             on: true,
-            lines: HALF_DONE_NOTICE,
+            lines: NOW_OFF_NOTICE,
         });
+    }
+}
+
+/// A vault of this version showed up where an outdated one was (a backup
+/// restored): the outdated notice's advice no longer holds. A reset asked
+/// for because of it is cancelled (the typed word wiped), and the unlock
+/// prompt is asked for again.
+fn follow_restored_vault(app: &mut App) {
+    app.unlock_asked = false;
+    app.push_log("[ INFO] The saved keys can be opened again (a backup restored?): unlock them");
+    if app.active_popup == ActivePopup::ConfirmReset {
+        clear_input(app);
+        app.active_popup = ActivePopup::None;
+        app.push_log("[ INFO] Reset cancelled: the saved keys are of this version again");
     }
 }
 

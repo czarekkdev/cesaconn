@@ -222,6 +222,10 @@ pub struct App {
     /// "Enhanced on" lost the answer to its automatic-login-off step and
     /// Enhanced didn't come on: the next status says what happened.
     enhanced_unsettled: bool,
+    /// "Automatic login on" was sent and no status shows it on yet: the
+    /// Enhanced popup still warns that it goes off (the status may be older
+    /// than the request).
+    auto_login_on_sent: bool,
     /// How far the Enhanced popup's explanation is scrolled (a small
     /// terminal; the warning and the keys never scroll away).
     enhanced_scroll: u16,
@@ -310,6 +314,7 @@ impl App {
             unlock_error: None,
             enhanced_notice: None,
             enhanced_unsettled: false,
+            auto_login_on_sent: false,
             enhanced_scroll: 0,
             enhanced_cramped: false,
         }
@@ -898,7 +903,10 @@ mod tests {
 
         handle_link_event(
             &mut app,
-            LinkEvent::Unlocked(Err(IpcErrors::Daemon(DaemonError::WrongPassword))),
+            LinkEvent::Unlocked {
+                both: false,
+                result: Err(IpcErrors::Daemon(DaemonError::WrongPassword)),
+            },
         );
         handle_link_event(&mut app, up_locked(true, false));
         assert_eq!(app.active_popup, ActivePopup::Unlock);
@@ -949,7 +957,10 @@ mod tests {
         let mut app = App::new();
         handle_link_event(
             &mut app,
-            LinkEvent::Unlocked(Err(IpcErrors::Daemon(DaemonError::WrongPassword))),
+            LinkEvent::Unlocked {
+                both: false,
+                result: Err(IpcErrors::Daemon(DaemonError::WrongPassword)),
+            },
         );
         assert!(app.logs.iter().any(|l| l.contains("Wrong data password")));
         assert!(matches!(app.outbox.as_slice(), [Command::Refresh]));
@@ -999,7 +1010,10 @@ mod tests {
         let mut app = App::new();
         handle_link_event(
             &mut app,
-            LinkEvent::Unlocked(Err(IpcErrors::Daemon(DaemonError::UnlockDelayed))),
+            LinkEvent::Unlocked {
+                both: false,
+                result: Err(IpcErrors::Daemon(DaemonError::UnlockDelayed)),
+            },
         );
         assert!(
             app.logs
@@ -2202,7 +2216,10 @@ mod tests {
         );
         select(&mut app, ENHANCED_LABEL);
         handle_settings_enter(&mut app);
-        assert!(screen(&mut app).contains("Automatic login is turned off with it"));
+        assert!(words_in_order(
+            &rows_of(&mut app, 80, 24),
+            "Automatic login is turned off first. It stays off even if this fails."
+        ));
 
         handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
         assert!(matches!(app.outbox.as_slice(), [Command::EnhancedOn]));
@@ -2304,7 +2321,10 @@ mod tests {
 
         handle_link_event(
             &mut app,
-            LinkEvent::Unlocked(Err(IpcErrors::Daemon(DaemonError::WrongPassword))),
+            LinkEvent::Unlocked {
+                both: true,
+                result: Err(IpcErrors::Daemon(DaemonError::WrongPassword)),
+            },
         );
         assert!(
             app.logs
@@ -2335,7 +2355,10 @@ mod tests {
         handle_unlock_input(&mut app, KeyCode::Esc);
         handle_link_event(
             &mut app,
-            LinkEvent::Unlocked(Err(IpcErrors::Daemon(DaemonError::NeedsBothPasswords))),
+            LinkEvent::Unlocked {
+                both: false,
+                result: Err(IpcErrors::Daemon(DaemonError::NeedsBothPasswords)),
+            },
         );
         handle_link_event(&mut app, status_event(locked_enhanced()));
         assert_eq!(app.active_popup, ActivePopup::UnlockBoth(JoinStep::Auth));
@@ -3152,12 +3175,14 @@ mod tests {
         assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
         handle_link_event(&mut app, status_event(both_off));
         assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
-        assert!(screen(&mut app).contains("security stayed off"));
+        // a snapshot: the current settings, never "failed" (it may still run)
+        assert!(screen(&mut app).contains("both show off"));
         assert!(
             app.logs
                 .iter()
-                .any(|l| l.contains("Enhanced security stayed off"))
+                .any(|l| l.contains("both show off right now"))
         );
+        assert!(!app.logs.iter().any(|l| l.contains("stayed off")));
         assert!(
             !app.outbox
                 .iter()
@@ -3458,7 +3483,9 @@ mod tests {
                     must.push(' ');
                     must.push_str(line);
                 }
-                must.push_str(" Automatic login is turned off with it. y: yes Esc/n: cancel");
+                must.push_str(
+                    " Automatic login is turned off first. It stays off even if this fails. y: yes Esc/n: cancel",
+                );
 
                 let rows = rows_of(&mut app, width, height);
                 assert!(
@@ -3524,5 +3551,212 @@ mod tests {
         assert!(!app.enhanced_cramped);
         handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
         assert!(matches!(app.outbox.as_slice(), [Command::EnhancedOn]));
+    }
+
+    /// Test that a wrong password is reported for the request really sent:
+    /// both passwords say "auth or data" even after a failed refresh lost
+    /// the mode, the data password alone says "data" even while the last
+    /// status says Enhanced
+    #[test]
+    fn test_unlock_error_follows_request() {
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        handle_link_event(&mut app, LinkEvent::Refreshed(Err(IpcErrors::Timeout)));
+        handle_link_event(
+            &mut app,
+            LinkEvent::Unlocked {
+                both: true,
+                result: Err(IpcErrors::Daemon(DaemonError::WrongPassword)),
+            },
+        );
+        assert_eq!(app.unlock_error, Some("Wrong password (auth or data)."));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.contains("the auth or the data password"))
+        );
+
+        handle_link_event(&mut app, status_event(locked_enhanced()));
+        handle_link_event(
+            &mut app,
+            LinkEvent::Unlocked {
+                both: false,
+                result: Err(IpcErrors::Daemon(DaemonError::WrongPassword)),
+            },
+        );
+        assert_eq!(app.unlock_error, Some("Wrong data password."));
+    }
+
+    /// Test that a confirmed reset drops what an Enhanced attempt left (a
+    /// pending outcome, a notice), so the fresh device's status never opens
+    /// a notice about the vault that is gone
+    #[test]
+    fn test_reset_drops_enhanced_attempt() {
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Timeout),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        assert!(app.enhanced_unsettled && app.enhanced_notice.is_some());
+        handle_confirm_enhanced_input(&mut app, KeyCode::Esc, true);
+        app.enhanced_notice = Some(EnhancedNotice {
+            on: true,
+            lines: HALF_DONE_NOTICE,
+        });
+
+        handle_link_event(&mut app, LinkEvent::DeviceReset(Ok(())));
+        assert!(!app.enhanced_unsettled && app.enhanced_notice.is_none());
+        handle_link_event(&mut app, status_event(Status::default()));
+        assert_ne!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        assert_eq!(app.enhanced_notice, None);
+    }
+
+    /// Test that the Enhanced popup warns about automatic login while
+    /// turning it on is on its way (no status shows it yet), stops once a
+    /// refusal comes back, and keeps warning once the status shows it on
+    #[test]
+    fn test_enhanced_warns_for_auto_login_on_its_way() {
+        let warning = "Automatic login is turned off first.";
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        let idx = app
+            .settings
+            .iter()
+            .position(|s| s.label == AUTO_LOGIN_LABEL)
+            .unwrap();
+        handle_security_warning_input(&mut app, KeyCode::Char('y'), idx);
+        assert!(matches!(
+            app.outbox.as_slice(),
+            [Command::SetAutoLogin(true)]
+        ));
+
+        app.active_popup = ActivePopup::ConfirmEnhanced(true);
+        assert!(words_in_order(&rows_of(&mut app, 80, 24), warning));
+        // a status from before the request: still on its way
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        assert!(words_in_order(&rows_of(&mut app, 80, 24), warning));
+
+        // refused: nothing on its way, no warning
+        handle_link_event(
+            &mut app,
+            LinkEvent::AutoLoginSet {
+                on: true,
+                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            },
+        );
+        assert!(!app.auto_login_on_sent);
+        assert!(!words_in_order(&rows_of(&mut app, 80, 24), warning));
+
+        // done: the status shows it, and the warning follows the status
+        handle_security_warning_input(&mut app, KeyCode::Char('y'), idx);
+        app.active_popup = ActivePopup::ConfirmEnhanced(true);
+        handle_link_event(
+            &mut app,
+            status_event(Status {
+                auto_login: true,
+                ..unlocked_saved()
+            }),
+        );
+        assert!(!app.auto_login_on_sent);
+        assert!(words_in_order(&rows_of(&mut app, 80, 24), warning));
+    }
+
+    /// Test that a valid vault restored where an outdated one was cancels
+    /// a reset asked for meanwhile (the typed word wiped, nothing sent),
+    /// and opens the unlock prompt even after the outdated notice was
+    /// closed
+    #[test]
+    fn test_restored_vault_cancels_reset_and_asks_unlock() {
+        let outdated = Status {
+            vault_outdated: true,
+            enhanced: false,
+            ..locked_enhanced()
+        };
+        let restored = Status {
+            enhanced: false,
+            ..locked_enhanced()
+        };
+
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(outdated));
+        assert_eq!(app.active_popup, ActivePopup::VaultOutdated);
+        handle_vault_outdated_input(&mut app, KeyCode::Esc);
+        app.active_popup = ActivePopup::ConfirmReset;
+        for c in "RES".chars() {
+            handle_confirm_reset_input(&mut app, KeyCode::Char(c));
+        }
+
+        handle_link_event(&mut app, status_event(restored));
+        assert_eq!(app.active_popup, ActivePopup::Unlock);
+        assert!(app.input_buf.is_empty());
+        assert!(!app.outbox.iter().any(|c| matches!(c, Command::ResetDevice)));
+        assert!(app.logs.iter().any(|l| l.contains("Reset cancelled")));
+
+        // notice closed, nothing else open: the prompt opens all the same
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(outdated));
+        handle_vault_outdated_input(&mut app, KeyCode::Esc);
+        handle_link_event(&mut app, status_event(restored));
+        assert_eq!(app.active_popup, ActivePopup::Unlock);
+    }
+
+    /// Test that the unlock prompts wrap on a narrow terminal without
+    /// losing a word or the keys, the cursor stays on the stars' row, and
+    /// the two-step prompt says "Enter: unlock" on its last step
+    #[test]
+    fn test_unlock_prompts_narrow() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let intro = "The saved keys are locked (the daemon restarted).";
+        let both = "Enhanced security: both passwords unlock them.";
+        let cases = [
+            (
+                ActivePopup::UnlockBoth(JoinStep::Auth),
+                format!(
+                    "{intro} {both} Auth password: Enter: next Esc: later (Settings > Data key)"
+                ),
+            ),
+            (
+                ActivePopup::UnlockBoth(JoinStep::Data),
+                format!(
+                    "{intro} {both} Data password: Enter: unlock Esc: later (Settings > Data key)"
+                ),
+            ),
+            (
+                ActivePopup::Unlock,
+                format!("{intro} Data password: Enter: unlock Esc: later (Settings > Data key)"),
+            ),
+        ];
+        for width in [40u16, 60, 80] {
+            for (popup, words) in &cases {
+                let mut app = App::new();
+                handle_link_event(&mut app, status_event(locked_enhanced()));
+                app.active_popup = popup.clone();
+                app.unlock_error = Some("Wrong password (auth or data).");
+                for c in "secret".chars() {
+                    push_input(&mut app, c);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+                let cursor = terminal.get_cursor_position().unwrap();
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<String> = (0..24)
+                    .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                    .collect();
+                assert!(
+                    words_in_order(&rows, words),
+                    "{width} {popup:?}\n{}",
+                    rows.join("\n")
+                );
+                assert!(words_in_order(&rows, "Wrong password (auth or data)."));
+
+                let row = &rows[usize::from(cursor.y)];
+                assert!(row.contains("******"), "{width} {popup:?}: cursor on {row}");
+                assert_eq!(buffer[(cursor.x.saturating_sub(1), cursor.y)].symbol(), "*");
+            }
+        }
     }
 }

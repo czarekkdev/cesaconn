@@ -93,8 +93,13 @@ pub enum LinkEvent {
         kind: KeyKind,
         result: Result<(), IpcErrors>,
     },
-    /// Answer to [`Command::Unlock`] and [`Command::UnlockBoth`].
-    Unlocked(Result<(), IpcErrors>),
+    /// Answer to [`Command::Unlock`] (`both` false) and
+    /// [`Command::UnlockBoth`] (`both` true): which one it was, so a wrong
+    /// password is reported for the request that was really sent.
+    Unlocked {
+        both: bool,
+        result: Result<(), IpcErrors>,
+    },
     /// Answer to [`Command::SetAutoLogin`].
     AutoLoginSet {
         on: bool,
@@ -216,13 +221,15 @@ async fn run_command(socket: Option<&PathBuf>, command: Command) -> LinkEvent {
                 result: send_done(socket, request).await,
             }
         }
-        Command::Unlock(update) => {
-            LinkEvent::Unlocked(send_done(socket, Request::Unlock(update)).await)
-        }
+        Command::Unlock(update) => LinkEvent::Unlocked {
+            both: false,
+            result: send_done(socket, Request::Unlock(update)).await,
+        },
         // both passwords move into the request, wiped when it is dropped
-        Command::UnlockBoth(passwords) => {
-            LinkEvent::Unlocked(send_done(socket, Request::UnlockBoth(passwords)).await)
-        }
+        Command::UnlockBoth(passwords) => LinkEvent::Unlocked {
+            both: true,
+            result: send_done(socket, Request::UnlockBoth(passwords)).await,
+        },
         Command::SetEnhanced(on) => LinkEvent::EnhancedSet {
             on,
             result: send_done(socket, Request::SetEnhanced(on)).await,
@@ -477,7 +484,13 @@ mod tests {
         assert!(link.send(Command::Unlock(PasswordUpdate {
             password: Zeroizing::new(b"data password!".to_vec()),
         })));
-        assert_eq!(wait_for_event(&link), LinkEvent::Unlocked(Ok(())));
+        assert_eq!(
+            wait_for_event(&link),
+            LinkEvent::Unlocked {
+                both: false,
+                result: Ok(())
+            }
+        );
         let Request::Unlock(sent) = Request::decode(&seen_rx.recv().unwrap()).unwrap() else {
             panic!("expected an unlock request");
         };
@@ -492,7 +505,13 @@ mod tests {
                 password: Zeroizing::new(b"data pw ".to_vec()),
             },
         })));
-        assert_eq!(wait_for_event(&link), LinkEvent::Unlocked(Ok(())));
+        assert_eq!(
+            wait_for_event(&link),
+            LinkEvent::Unlocked {
+                both: true,
+                result: Ok(())
+            }
+        );
         let Some(Request::UnlockBoth(sent)) = Request::decode(&seen_rx.recv().unwrap()) else {
             panic!("not an UnlockBoth");
         };

@@ -1,9 +1,11 @@
 //! OS keychain access for the daemon's one keychain item.
 //!
 //! The vault doesn't need the keychain (its salts are in its own header).
-//! The only item is [`Item::DataKey`]: `d_key (32)`, kept only while the
-//! user has opted in to automatic login, after a warning that its security
-//! then rests on the OS.
+//! The only item kept is [`Item::DataKey`]: `d_key (32)`, kept only while
+//! the user has opted in to automatic login, after a warning that its
+//! security then rests on the OS. [`Item::LegacySalts`] is what older
+//! versions kept the vault's salts in: never read or written, only removed
+//! by a reset.
 //!
 //! macOS: the login keychain, never iCloud-synchronised. The stricter data
 //! protection keychain (`WhenUnlockedThisDeviceOnly`) needs the entitlement that
@@ -25,6 +27,10 @@ pub const SERVICE: &str = "dev.czarekk.cesaconn";
 pub enum Item {
     /// `d_key` (32 bytes), automatic login only.
     DataKey,
+    /// The salts an older version (vault v2) kept here. Never read or
+    /// written: a reset removes it, so with the device reset an old vault
+    /// backup can't be opened here by an older build with the old password.
+    LegacySalts,
 }
 
 impl Item {
@@ -32,6 +38,7 @@ impl Item {
     pub fn account(self) -> &'static str {
         match self {
             Item::DataKey => "data-key",
+            Item::LegacySalts => "salts",
         }
     }
 }
@@ -156,11 +163,13 @@ impl SecretStore for OsKeychain {
 mod tests {
     use super::*;
 
-    /// Test that the item keeps the account name it always had, so a key
-    /// saved by an earlier build is still found (and removed by a reset)
+    /// Test that the items keep the account names they always had, so a
+    /// key or the salts saved by an earlier build are still found (and
+    /// removed by a reset)
     #[test]
     fn test_item_account_name() {
         assert_eq!(Item::DataKey.account(), "data-key");
+        assert_eq!(Item::LegacySalts.account(), "salts");
     }
 
     /// Test the real macOS keychain: set, get, replace, delete, delete again.

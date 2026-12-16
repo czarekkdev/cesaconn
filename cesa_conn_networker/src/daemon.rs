@@ -323,6 +323,10 @@ struct KeySlots {
     outdated: bool,
     /// `d_key` is in the OS keychain.
     auto_login: bool,
+    /// Header reads applied while locked, counted: a status recheck that
+    /// read the file before a newer read (an unlock's) was applied never
+    /// overwrites it.
+    header_reads: u64,
     /// Wrong unlock passwords since the last success (see [`unlock_delay`]).
     unlock_failures: u32,
     /// No unlock attempt is accepted before this moment.
@@ -337,12 +341,25 @@ impl KeySlots {
         if !self.locked {
             return;
         }
+        self.header_reads = self.header_reads.wrapping_add(1);
         self.outdated = matches!(header, Err(VaultErrors::Outdated));
         if let Ok(header) = header {
             self.locked_enhanced = header.mode == Mode::Enhanced;
         } else if self.outdated {
             self.locked_enhanced = false;
         }
+    }
+
+    /// [`KeySlots::follow_header`] for a status recheck that read `header`
+    /// when `seen` header reads were applied: only if no other read was
+    /// applied since and the vault still counts as outdated (an unlock or
+    /// a reset meanwhile has the last word). Whether it was applied.
+    fn follow_recheck(&mut self, seen: u64, header: &Result<Header, VaultErrors>) -> bool {
+        if self.header_reads != seen || !(self.locked && self.outdated) {
+            return false;
+        }
+        self.follow_header(header);
+        true
     }
 }
 
@@ -808,12 +825,13 @@ impl Daemon {
         let Some(storage) = &self.storage else {
             return;
         };
-        {
+        let seen = {
             let keys = self.keys.read().await;
             if !(keys.locked && keys.outdated) {
                 return;
             }
-        }
+            keys.header_reads
+        };
 
         let path = storage.path.clone();
         let Ok(Ok(Some(file))) = blocking(move || vault::read_file(&path)).await else {
@@ -822,11 +840,8 @@ impl Daemon {
         let header = vault::read_header(&file);
         drop(file);
 
-        let mut keys = self.keys.write().await;
-        // still in that state: an unlock or a reset meanwhile has the last word
-        if keys.outdated {
-            keys.follow_header(&header);
-        }
+        // an unlock's read applied meanwhile is newer: this one is dropped
+        self.keys.write().await.follow_recheck(seen, &header);
     }
 
     /// The current paired-devices list (the handle; see `trusted_peers`).
@@ -2040,7 +2055,10 @@ mod tests {
         let d_key = enhanced_vault(&storage).await;
         storage.store.put(Item::DataKey, &d_key).await;
         let daemon = storage.daemon().await;
+        let gets = storage.store.reads_and_deletes().0;
         ask(&daemon, both(AUTH_PW, DATA_PW)).await.unwrap();
+        // removed unread: a keychain that refuses reads can't hide it
+        assert_eq!(storage.store.reads_and_deletes().0, gets);
         let status = daemon.status().await;
         assert!(!status.locked && status.enhanced && !status.auto_login);
         assert!(!storage.store.has(Item::DataKey).await);
@@ -2055,7 +2073,9 @@ mod tests {
         let daemon = storage.daemon().await;
         assert!(daemon.status().await.vault_outdated);
         vault::write_file_atomic(&storage.path(), &valid).unwrap();
+        let gets = storage.store.reads_and_deletes().0;
         ask(&daemon, both(AUTH_PW, DATA_PW)).await.unwrap();
+        assert_eq!(storage.store.reads_and_deletes().0, gets);
         assert!(!daemon.status().await.auto_login);
         assert!(!storage.store.has(Item::DataKey).await);
         drop(daemon);
@@ -2064,7 +2084,9 @@ mod tests {
         storage.store.put(Item::DataKey, &d_key).await;
         storage.store.fail_delete.store(true, Ordering::SeqCst);
         let daemon = storage.daemon().await;
+        let gets = storage.store.reads_and_deletes().0;
         ask(&daemon, both(AUTH_PW, DATA_PW)).await.unwrap();
+        assert_eq!(storage.store.reads_and_deletes().0, gets);
         let status = daemon.status().await;
         assert!(!status.locked && status.enhanced && status.auto_login);
         assert!(storage.store.has(Item::DataKey).await);
@@ -2073,85 +2095,6 @@ mod tests {
         ask(&daemon, Request::SetAutoLogin(false)).await.unwrap();
         assert!(!daemon.status().await.auto_login);
         assert!(!storage.store.has(Item::DataKey).await);
-    }
-
-    /// Test that the data password opening a Standard vault restored while
-    /// the daemon ran (the start saw an Enhanced or an outdated file and
-    /// read no key) shows automatic login as the keychain has it: on with a
-    /// key kept there, which stays (no delete, no write), off without one;
-    /// a keychain that refuses or doesn't exist still lets the unlock work
-    /// and leaves the shown state as it was
-    #[tokio::test]
-    async fn test_standard_unlock_refreshes_auto_login() {
-        let storage = TestStorage::new("std-unlock-refresh");
-        let daemon = storage.daemon().await;
-        setup(&daemon).await;
-        let (_, d_key) = key_bytes(&daemon).await;
-        let standard = std::fs::read(storage.path()).unwrap();
-        ask(&daemon, Request::SetEnhanced(true)).await.unwrap();
-        let enhanced = std::fs::read(storage.path()).unwrap();
-        drop(daemon);
-        let mut outdated = standard.clone();
-        outdated[8] = 2;
-
-        for (start, file) in [("enhanced", &enhanced), ("outdated", &outdated)] {
-            for key_kept in [true, false] {
-                let name = format!("{start}-{key_kept}");
-                storage.store.items.lock().await.clear();
-                if key_kept {
-                    storage.store.put(Item::DataKey, &d_key).await;
-                }
-                vault::write_file_atomic(&storage.path(), file).unwrap();
-                let daemon = storage.daemon().await;
-                let status = daemon.status().await;
-                assert!(status.locked && !status.auto_login, "{name}");
-
-                vault::write_file_atomic(&storage.path(), &standard).unwrap();
-                let sets = storage.store.sets.load(Ordering::SeqCst);
-                let deletes = storage.store.reads_and_deletes().1;
-                ask(&daemon, Request::Unlock(update(DATA_PW)))
-                    .await
-                    .unwrap();
-                let status = daemon.status().await;
-                assert!(!status.locked && !status.enhanced, "{name}");
-                assert_eq!(status.auto_login, key_kept, "{name}");
-                assert_eq!(storage.store.has(Item::DataKey).await, key_kept, "{name}");
-                assert_eq!(storage.store.sets.load(Ordering::SeqCst), sets, "{name}");
-                assert_eq!(storage.store.reads_and_deletes().1, deletes, "{name}");
-            }
-        }
-
-        // the keychain can't answer: unlocked anyway, shown state unchanged,
-        // both off (an Enhanced start reads nothing) and on (a Standard
-        // start found a key of the wrong size and kept it)
-        let wrong_size = [0x42; 5];
-        for (start, kept, shown) in [
-            (&enhanced, &d_key[..], false),
-            (&standard, &wrong_size[..], true),
-        ] {
-            for unsupported in [false, true] {
-                let name = format!("{shown}-{unsupported}");
-                storage.store.put(Item::DataKey, kept).await;
-                vault::write_file_atomic(&storage.path(), start).unwrap();
-                let daemon = storage.daemon().await;
-                let status = daemon.status().await;
-                assert!(status.locked && status.auto_login == shown, "{name}");
-                if unsupported {
-                    storage.store.unsupported.store(true, Ordering::SeqCst);
-                } else {
-                    storage.store.fail.store(true, Ordering::SeqCst);
-                }
-                vault::write_file_atomic(&storage.path(), &standard).unwrap();
-                ask(&daemon, Request::Unlock(update(DATA_PW)))
-                    .await
-                    .unwrap();
-                storage.store.fail.store(false, Ordering::SeqCst);
-                storage.store.unsupported.store(false, Ordering::SeqCst);
-                let status = daemon.status().await;
-                assert!(!status.locked && status.auto_login == shown, "{name}");
-                assert!(storage.store.has(Item::DataKey).await, "{name}");
-            }
-        }
     }
 
     /// Test that a data-password change in Enhanced mode never writes the
@@ -2250,6 +2193,33 @@ mod tests {
         let status = daemon.status().await;
         assert!(status.locked && !status.auto_login);
         assert!(!storage.store.has(Item::DataKey).await);
+    }
+
+    /// Test that a status recheck that read the file before an unlock's
+    /// newer read was applied is dropped: the unlock saw the outdated file
+    /// again, and the older read (a valid Enhanced vault) never replaces it
+    #[tokio::test]
+    async fn test_status_recheck_never_overwrites_newer() {
+        let storage = TestStorage::new("recheck-order");
+        enhanced_vault(&storage).await;
+        let valid = vault::read_header(&std::fs::read(storage.path()).unwrap());
+        assert!(valid.is_ok());
+
+        let mut keys = KeySlots {
+            locked: true,
+            outdated: true,
+            ..KeySlots::default()
+        };
+        // the recheck starts (read taken), then an unlock reads the old file
+        let seen = keys.header_reads;
+        keys.follow_header(&Err(VaultErrors::Outdated));
+        assert!(!keys.follow_recheck(seen, &valid));
+        assert!(keys.outdated && !keys.locked_enhanced);
+
+        // nothing in between: the recheck is applied
+        let seen = keys.header_reads;
+        assert!(keys.follow_recheck(seen, &valid));
+        assert!(!keys.outdated && keys.locked_enhanced);
     }
 
     /// Test that a locked daemon on an outdated vault notices a valid vault
@@ -4055,7 +4025,8 @@ mod tests {
         assert_eq!(fingerprints(&restarted).await, [fp_phone, fp_tablet]);
     }
 
-    /// Test that a reset wipes everything (vault file, keychain item, keys,
+    /// Test that a reset wipes everything (vault file, keychain items (the
+    /// older version's salts too), keys,
     /// paired devices, networking), works while locked, and leaves a device
     /// that starts fresh and may join
     #[tokio::test]
@@ -4065,6 +4036,8 @@ mod tests {
         setup(&daemon).await;
         ask(&daemon, Request::SetAutoLogin(true)).await.unwrap();
         ask(&daemon, Request::SetSync(true)).await.unwrap();
+        // left by an older version (vault v2)
+        storage.store.put(Item::LegacySalts, &[7; 64]).await;
         daemon
             .peer_list()
             .await
@@ -4099,6 +4072,7 @@ mod tests {
         assert!(daemon.is_fresh().await);
         assert!(!storage.path().exists());
         assert!(!storage.store.has(Item::DataKey).await);
+        assert!(!storage.store.has(Item::LegacySalts).await);
 
         // a restart finds nothing either
         let restarted = storage.daemon_on_localhost().await;

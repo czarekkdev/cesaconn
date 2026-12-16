@@ -732,35 +732,68 @@ pub(super) fn render_confirm_change_popup(frame: &mut Frame, area: Rect, kind: K
 
 /// The data password that unlocks the saved keys after a daemon restart.
 pub(super) fn render_unlock_popup(frame: &mut Frame, area: Rect, app: &App) {
+    let intro = [(
+        "  The saved keys are locked (the daemon restarted).",
+        Style::default().fg(Color::Yellow),
+    )];
+    render_password_popup(
+        frame,
+        area,
+        app,
+        " Unlock ",
+        &intro,
+        "  Data password:",
+        "  Enter: unlock    Esc: later (Settings > Data key)",
+    );
+}
+
+/// An unlock prompt: `intro`, the field's label, the red reason, the
+/// stars and the keys. Every line is wrapped to the popup's width here and
+/// the height follows, so on a narrow terminal nothing is cut and the
+/// cursor stays on the stars' row.
+fn render_password_popup(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    title: &str,
+    intro: &[(&str, Style)],
+    label: &str,
+    help: &str,
+) {
     let w = 60u16.min(area.width);
-    let h = 8u16.min(area.height);
-    let popup = centered_rect(area, w, h);
+    // inside the borders
+    let inner = usize::from(w.saturating_sub(2));
     // borders, the indent and the cursor cell
     let stars = stars_in(app, w.saturating_sub(5));
 
-    let lines = vec![
-        Line::from(Span::styled(
-            "  The saved keys are locked (the daemon restarted).",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(Span::styled(
-            "  Data password:",
-            Style::default().fg(Color::Reset),
-        )),
-        unlock_error_line(app),
-        Line::from(format!("  {stars}")),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Enter: unlock    Esc: later (Settings > Data key)",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let push = |text: &str, style: Style, lines: &mut Vec<Line<'static>>| {
+        for piece in wrap_to_width(text, inner) {
+            lines.push(Line::from(Span::styled(piece.to_owned(), style)));
+        }
+    };
+    for (text, style) in intro {
+        push(text, *style, &mut lines);
+    }
+    push(label, Style::default().fg(Color::Reset), &mut lines);
+    if let Some(reason) = unlock_error_text(app) {
+        push(&reason, Style::default().fg(Color::Red), &mut lines);
+    } else {
+        lines.push(Line::from(""));
+    }
+    let stars_row = lines.len();
+    lines.push(Line::from(format!("  {stars}")));
+    lines.push(Line::from(""));
+    push(help, Style::default().fg(Color::DarkGray), &mut lines);
+
+    let h = to_u16(lines.len().saturating_add(2)).min(area.height);
+    let popup = centered_rect(area, w, h);
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
-                .title(" Unlock ")
+                .title(title.to_owned())
                 .title_alignment(Alignment::Center)
                 .border_type(BorderType::Double)
                 .style(Style::default().fg(Color::Cyan)),
@@ -768,12 +801,19 @@ pub(super) fn render_unlock_popup(frame: &mut Frame, area: Rect, app: &App) {
         popup,
     );
 
+    // on the stars' row, never below the popup's last inside row
+    let last_inside = popup.y.saturating_add(popup.height.saturating_sub(2));
+    let row = popup
+        .y
+        .saturating_add(1)
+        .saturating_add(to_u16(stars_row))
+        .min(last_inside);
     frame.set_cursor_position((
         popup
             .x
             .saturating_add(3)
             .saturating_add(to_u16(stars.len())),
-        popup.y.saturating_add(4),
+        row,
     ));
 }
 
@@ -966,72 +1006,43 @@ fn stars_in(app: &App, room: u16) -> String {
     fit_tail(&"*".repeat(app.input_buf.chars().count()), room)
 }
 
-/// The red reason line of an unlock prompt: the wait while the daemon
-/// refuses unlocks, else why the last try failed (an empty line when
-/// nothing did).
-fn unlock_error_line(app: &App) -> Line<'static> {
-    let red = Style::default().fg(Color::Red);
+/// The red reason of an unlock prompt: the wait while the daemon refuses
+/// unlocks, else why the last try failed (`None` when nothing did).
+fn unlock_error_text(app: &App) -> Option<String> {
     match (unlock_wait(app), app.unlock_error) {
-        (secs @ 1.., _) => Line::from(Span::styled(
-            format!("  Too many wrong passwords: wait {secs} s."),
-            red,
-        )),
-        (_, Some(reason)) => Line::from(Span::styled(format!("  {reason}"), red)),
-        (_, None) => Line::from(""),
+        (secs @ 1.., _) => Some(format!("  Too many wrong passwords: wait {secs} s.")),
+        (_, Some(reason)) => Some(format!("  {reason}")),
+        (_, None) => None,
     }
 }
 
 /// Enhanced security's unlock: the auth password, then the data password
 /// (one star per character).
 pub(super) fn render_unlock_both_popup(frame: &mut Frame, area: Rect, step: JoinStep, app: &App) {
-    let (title, which) = match step {
-        JoinStep::Auth => (" Unlock (1/2) ", "  Auth password:"),
-        JoinStep::Data => (" Unlock (2/2) ", "  Data password:"),
+    // Enter moves on from the auth password, and unlocks from the data one
+    let (title, which, help) = match step {
+        JoinStep::Auth => (
+            " Unlock (1/2) ",
+            "  Auth password:",
+            "  Enter: next    Esc: later (Settings > Data key)",
+        ),
+        JoinStep::Data => (
+            " Unlock (2/2) ",
+            "  Data password:",
+            "  Enter: unlock    Esc: later (Settings > Data key)",
+        ),
     };
-    let w = 60u16.min(area.width);
-    let h = 9u16.min(area.height);
-    let popup = centered_rect(area, w, h);
-    // borders, the indent and the cursor cell
-    let stars = stars_in(app, w.saturating_sub(5));
-
-    let lines = vec![
-        Line::from(Span::styled(
+    let intro = [
+        (
             "  The saved keys are locked (the daemon restarted).",
             Style::default().fg(Color::Yellow),
-        )),
-        Line::from(Span::styled(
+        ),
+        (
             "  Enhanced security: both passwords unlock them.",
             Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(which, Style::default().fg(Color::Reset))),
-        unlock_error_line(app),
-        Line::from(format!("  {stars}")),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Enter: next    Esc: later (Settings > Data key)",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::bordered()
-                .title(title)
-                .title_alignment(Alignment::Center)
-                .border_type(BorderType::Double)
-                .style(Style::default().fg(Color::Cyan)),
         ),
-        popup,
-    );
-
-    frame.set_cursor_position((
-        popup
-            .x
-            .saturating_add(3)
-            .saturating_add(to_u16(stars.len())),
-        popup.y.saturating_add(5),
-    ));
+    ];
+    render_password_popup(frame, area, app, title, &intro, which, help);
 }
 
 /// "Turn Enhanced security on / off?": what it changes, then y / n. The
@@ -1085,8 +1096,13 @@ pub(super) fn render_confirm_enhanced_popup(
             ]
             .map(|text| (text.to_owned(), gray)),
         );
-        if auto_login_on(app) {
-            tail.push(("  Automatic login is turned off with it.".to_owned(), red));
+        // also when turning it on was just sent and no status shows it yet
+        if auto_login_on(app) || app.auto_login_on_sent {
+            tail.push((
+                "  Automatic login is turned off first. It stays off even if this fails."
+                    .to_owned(),
+                red,
+            ));
         }
     } else {
         body.extend(

@@ -892,6 +892,7 @@ pub(super) fn handle_security_warning_input(app: &mut App, code: KeyCode, idx: u
             if is_auto_login(app, idx) {
                 // the daemon decides; the switch follows its status
                 app.enhanced_unsettled = false;
+                app.auto_login_on_sent = true;
                 app.outbox.push(Command::SetAutoLogin(true));
                 app.push_log(
                     "[ WARN] Turning automatic login on: your data key goes to the OS keychain",

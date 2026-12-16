@@ -722,6 +722,18 @@ pub fn read_file(path: &Path) -> Result<Option<Vec<u8>>, VaultErrors> {
 /// the new file IS the vault, so a failed directory fsync only logs (see
 /// [`after_replace`]): the caller must not keep its old state.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultErrors> {
+    write_file_atomic_with(path, bytes, |dir| {
+        std::fs::File::open(dir).and_then(|d| d.sync_all())
+    })
+}
+
+/// [`write_file_atomic`] with the directory fsync passed in (tests make it
+/// fail).
+fn write_file_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    sync: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), VaultErrors> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let dir = path.parent().ok_or(VaultErrors::Io)?;
@@ -749,7 +761,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultErrors> {
         return result;
     }
 
-    after_replace(std::fs::File::open(dir).and_then(|d| d.sync_all()))
+    after_replace(sync(dir))
 }
 
 /// The outcome of a write or delete once the file was already replaced
@@ -1219,6 +1231,26 @@ mod tests {
         assert_eq!(after_replace(Ok(())), Ok(()));
         let failed = std::io::Error::other("fsync failed");
         assert_eq!(after_replace(Err(failed)), Ok(()));
+    }
+
+    /// Test that the real writer reports a save whose directory fsync
+    /// failed after the rename as done: the new contents are the vault
+    #[test]
+    fn test_write_saved_when_dir_sync_fails() {
+        use std::cell::Cell;
+
+        let dir = test_dir("write-sync-fail");
+        let path = vault_path(&dir);
+        write_file_atomic(&path, b"old").unwrap();
+
+        let synced = Cell::new(0);
+        let failing = |_: &Path| {
+            synced.set(synced.get() + 1);
+            Err(std::io::Error::other("fsync failed"))
+        };
+        assert_eq!(write_file_atomic_with(&path, b"new", failing), Ok(()));
+        assert_eq!(synced.get(), 1);
+        assert_eq!(read_file(&path).unwrap().unwrap(), b"new");
     }
 
     /// Test that unpadding is strict: length must fit, padding must be zeros

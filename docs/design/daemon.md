@@ -333,9 +333,10 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
    restoring a valid backup of the current version: while locked and
    outdated, every `Status` reads the file's header again (only the header
    is looked at: no key, no Argon2, no guess counted; a failed read
-   changes nothing), so
-   a restored vault is seen without a restart and the UI offers to unlock
-   it. Then, in Standard mode only, if the keychain has a `data-key` item,
+   changes nothing), so a restored vault is seen without a restart and the
+   UI offers to unlock it. Header reads are counted: a recheck that read
+   the file before an unlock's newer read was applied is dropped, so an
+   older read never overwrites a newer one. Then, in Standard mode only, if the keychain has a `data-key` item,
    try automatic login:
    - wrong size: stay locked, warn;
    - it no longer opens the vault: delete it from the keychain, stay locked;
@@ -344,13 +345,13 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
    and no delete: the header isn't authenticated before an unlock, and a
    file whose mode byte was flipped must not wipe a Standard device's
    automatic-login key. A leftover `data-key` is removed once both
-   passwords opened the vault (6.4); until then it is never used. After
-   the data password opens a Standard vault, the daemon checks the
-   keychain for a `data-key` and shows automatic login as on exactly when
-   one is there (this covers a Standard vault restored after a start that
-   read no key). It is only read, never deleted or rewritten: it comes
-   from the user's own earlier opt-in. If the keychain can't answer, the
-   shown state stays, with a warning in the log.
+   passwords opened the vault (6.4); until then it is never used. A
+   Standard unlock doesn't read the keychain (its answer couldn't prove
+   the item belongs to this vault, and a keychain that hangs would hold
+   the unlock): after a start on an Enhanced or outdated file, a key kept
+   from the user's earlier opt-in stays unknown until the next start,
+   which reads it (his decision: it is the user's own, and restoring a
+   Standard backup restores that state).
 5. Serve IPC until Ctrl-C.
 
 ### 6.3 First setup **[built]**
@@ -398,8 +399,10 @@ no vault):
    the first 5 attempts run back to back, after the 5th wrong password it is
    1 s, doubling to 60 s. In Enhanced mode one attempt is one count (and
    costs three Argon2 runs), and the answer doesn't say which of the two
-   passwords was wrong: the KEK mixes both. A damaged file is
-   `StorageFailed`, never `WrongPassword`;
+   passwords was wrong: the KEK mixes both. Damage found after the DEK
+   unwrapped (the data layer, padding, contents) is `StorageFailed`; a
+   damaged wrapped DEK or its tag can't be told from a wrong password (the
+   GCM tag fails either way), so it is `WrongPassword` and counted;
 5. success: load `a_key` (Standard: from the vault; Enhanced: the derived
    one, which just opened it), the salts from the header, identity, config,
    peers; counter and delay reset;
@@ -428,7 +431,14 @@ locked spell: Esc leaves it to Settings > Data key (or Auth key), a wrong
 password or a daemon that comes back locked asks again, with the reason in
 red in the prompt. An outdated vault gets a notice instead (what happened,
 reset and join again) and no password field; a valid backup restored over
-it is noticed at the next refresh (6.2) and the unlock prompt opens. It waits while the daemon refuses unlocks, never covers another
+it is noticed at the next refresh (6.2) and the unlock prompt opens, also
+when the notice was closed before; a reset confirmation opened meanwhile
+is cancelled (the typed word wiped), since its reason is gone. The
+two-step prompt says "Enter: next" on the auth password and "Enter:
+unlock" on the data password; both prompts wrap their lines to the
+terminal and keep the cursor on the stars. A wrong password is reported
+for the request that was sent (both passwords: "auth or data"), not for
+the last status. It waits while the daemon refuses unlocks, never covers another
 popup (it opens on the next refresh), and closes, wiped, when the vault was
 unlocked some other way. The guessing rate is the same as
 with the sleep: one Argon2 attempt per delay.
@@ -569,9 +579,14 @@ refused Enhanced security, the Enhanced popup opens again and says so in
 red (never over another popup). A lost answer to the automatic-login-off
 step counts as unknown, not refused, and the next status decides: Enhanced
 on, nothing to report; automatic login off with Enhanced still off, the
-half-done notice; automatic login still on, it keeps waiting until a
-status or a new automatic-login change by the user settles it. The TUI
-never sends "automatic login on" to put the key back.
+popup says both show off right now (a status is a snapshot: the change
+may still be running, so it never says the attempt failed, and Enhanced
+coming on later closes it); automatic login still on, it keeps waiting
+until a status or a new automatic-login change by the user settles it.
+The TUI never sends "automatic login on" to put the key back. The popup
+warns that automatic login is turned off first (and stays off if turning
+Enhanced on fails) when the status says it is on, and also while a
+request to turn it on was sent and no status shows it yet.
 
 If turning Enhanced security on or off fails, the popup opens again with
 the reason in red, as well as the log line (on: automatic login stayed
@@ -811,8 +826,9 @@ use memory; `supported()` says whether the platform has a backend at all
 (macOS only today; Linux Secret Service needs a dependency decision,
 **[open]**).
 
-Builds before vault version 3 also wrote an item `salts`. It is not read or
-deleted any more; remove it by hand once:
+Builds before vault version 3 also wrote an item `salts`. It is never read
+or written any more; a reset deletes it with `data-key` (14.2), so a reset
+device can't open an old vault backup in an older build. By hand:
 `security delete-generic-password -s dev.czarekk.cesaconn -a salts`.
 
 ### 8.3 Vault file format, version 3 **[built]**
@@ -1865,9 +1881,12 @@ Order, under the change slot:
    unchanged state again);
 3. memory: the key slots are dropped (zeroized), the trusted-peer list is
    **replaced by a new one**, prompts cleared;
-4. the keychain item `data-key` is deleted (a platform without a keychain
-   has nothing to delete). A failure leaves a fresh device and returns
-   `StorageFailed`; a second reset removes it.
+4. the keychain items `data-key` and `salts` (an older version's, 8.2)
+   are deleted (a platform without a keychain has nothing to delete). A
+   failure leaves a fresh device and returns `StorageFailed`; a second
+   reset removes them. The TUI drops whatever an Enhanced attempt left
+   pending (a notice, an unknown outcome): it was about the vault that is
+   gone.
 
 Nothing from before comes back: a handshake of the old network that
 finishes late pairs into the old, dropped list (the daemon and the next
@@ -1894,7 +1913,8 @@ it started with and refuses after a reset.
 - The UI gets one error byte (7.4); details stay in the daemon log
   (`storage_error` logs the vault error and answers `StorageFailed`).
 - A wrong password and a damaged vault are different errors on purpose, so a
-  damaged file never looks like a typo.
+  damaged file never looks like a typo, except where they can't be told
+  apart: a damaged wrapped DEK fails its tag like a wrong password (6.4).
 - Warnings that must be loud: IPC signature check disabled, RAM-only storage,
   keychain refused, automatic login turned off, Enhanced security turned
   off, a vault of an older version, a leftover automatic-login key that
@@ -1921,10 +1941,11 @@ Tests (`cargo test --workspace --all-features`):
   start; a keychain refusing it leaves automatic login shown as on,
   turned off once it works), an Enhanced data-password change never
   writing the key, leaving Enhanced removing a leftover first (a refused
-  removal refuses the switch, no automatic login after a restart),
-  automatic login shown from the keychain after a Standard `Unlock` (a
-  restored vault after an Enhanced or outdated start; nothing written or
-  deleted; a failing keychain keeps the shown state),
+  removal refuses the switch, no automatic login after a restart), no
+  keychain read around `UnlockBoth` (counted), a status recheck that read
+  the file before an unlock's newer read dropped, a reset deleting the
+  older version's `salts` item too, a save whose directory sync fails
+  after the rename reported as saved (through the real writer),
   automatic login turned off while locked), an unlock opening the one
   file it read (paused right after the read by a test-only signal,
   bounded, for both unlock requests), an outdated vault
@@ -2019,7 +2040,15 @@ Tests (`cargo test --workspace --all-features`):
   Enhanced on (automatic login stayed on, not saved, other, lost answer)
   and a refused Enhanced off shown in the popup, the automatic-login
   warning and the keys kept visible at 60x12, 80x24 and 120x40 (the
-  explanation scrolls), `y` refused when even those don't fit;
+  explanation scrolls), `y` refused when even those don't fit; the
+  automatic-login warning while turning it on is on its way (gone after
+  a refusal), two lost answers with both switches off said as the
+  current settings (never "stayed off"), a reset dropping a pending
+  Enhanced attempt, a wrong password reported for the request sent (also
+  after a failed refresh), a restored vault cancelling a reset
+  confirmation and asking for the unlock even after the outdated notice
+  was closed, both unlock prompts whole at 40, 60 and 80 columns with
+  the cursor on the stars ("Enter: unlock" on the last step);
 - vault directory: a failed sync is an error for a directory created in
   this start and only a warning for one that already existed, an
   ancestor that is searchable but not readable still lets the vault be
@@ -2257,8 +2286,8 @@ Proposed in the own-vault-salts / Enhanced security PR, for his review:
   saying so in the popup (6.7);
 - Linux now saves its vault (it was RAM only for lack of a keychain); only
   automatic login waits for a Linux keychain backend (15);
-- the old keychain item `salts` is left alone (not read, not deleted); a
-  one-line command removes it (8.2).
+- the old keychain item `salts` is never read or written; a reset deletes
+  it, and a one-line command removes it by hand (8.2).
 
 Proposed in the connect-by-address PR, for his review:
 - `a` on Devices for a typed IP address, as two new requests (IPC 9)
