@@ -1034,80 +1034,161 @@ pub(super) fn render_unlock_both_popup(frame: &mut Frame, area: Rect, step: Join
     ));
 }
 
-/// "Turn Enhanced security on / off?": what it changes, then y / n.
-pub(super) fn render_confirm_enhanced_popup(frame: &mut Frame, area: Rect, on: bool, app: &App) {
+/// "Turn Enhanced security on / off?": what it changes, then y / n. The
+/// question, a notice, the automatic-login warning, a refusal and the keys
+/// always show; on a small terminal the explanation scrolls (Up / Down)
+/// between them, and a terminal too small even for those refuses y (said
+/// in red) until it is bigger.
+pub(super) fn render_confirm_enhanced_popup(
+    frame: &mut Frame,
+    area: Rect,
+    on: bool,
+    app: &mut App,
+) {
     let yellow = Style::default().fg(Color::Yellow);
     let gray = Style::default().fg(Color::DarkGray);
-    let mut lines = vec![Line::from("")];
+    let red = Style::default().fg(Color::Red);
+
+    let mut head: Vec<(String, Style)> = Vec::new();
+    let mut body: Vec<(String, Style)> = Vec::new();
+    let mut tail: Vec<(String, Style)> = Vec::new();
     if on {
-        lines.push(Line::from(Span::styled(
-            "  Turn Enhanced security on? (recommended)",
+        head.push((
+            "  Turn Enhanced security on? (recommended)".to_owned(),
             Style::default().fg(Color::Green),
-        )));
-        for text in app.enhanced_notice.unwrap_or_default() {
-            lines.push(Line::from(Span::styled(
-                *text,
-                Style::default().fg(Color::Red),
-            )));
-        }
-        for text in [
-            "  Protects this device's vault: it opens only with both",
-            "  passwords, at every start. The auth key is no longer",
-            "  saved in it.",
-        ] {
-            lines.push(Line::from(Span::styled(text, yellow)));
-        }
-        for text in [
-            "  An older Standard copy of the vault (a backup) still",
-            "  opens with the data password alone and gives the",
-            "  group's auth key (a new device still needs approval",
-            "  to pair). If such copies exist, change the auth",
-            "  password after.",
-        ] {
-            lines.push(Line::from(Span::styled(text, gray)));
-        }
+        ));
+    } else {
+        head.push(("  Turn Enhanced security off?".to_owned(), red));
+    }
+    let notice = app
+        .enhanced_notice
+        .filter(|n| n.on == on)
+        .map(|n| n.lines)
+        .unwrap_or_default();
+    head.extend(notice.iter().map(|text| ((*text).to_owned(), red)));
+    if on {
+        body.extend(
+            [
+                "  Protects this device's vault: it opens only with both",
+                "  passwords, at every start. The auth key is no longer",
+                "  saved in it.",
+            ]
+            .map(|text| (text.to_owned(), yellow)),
+        );
+        body.extend(
+            [
+                "  An older Standard copy of the vault (a backup) still",
+                "  opens with the data password alone and gives the",
+                "  group's auth key (a new device still needs approval",
+                "  to pair). If such copies exist, change the auth",
+                "  password after.",
+            ]
+            .map(|text| (text.to_owned(), gray)),
+        );
         if auto_login_on(app) {
-            lines.push(Line::from(Span::styled(
-                "  Automatic login is turned off with it.",
-                Style::default().fg(Color::Red),
-            )));
+            tail.push(("  Automatic login is turned off with it.".to_owned(), red));
         }
     } else {
-        lines.push(Line::from(Span::styled(
-            "  Turn Enhanced security off?",
-            Style::default().fg(Color::Red),
-        )));
-        for text in [
-            "  The auth key is saved in this device's vault again:",
-            "  the data password alone then opens it and gives the",
-            "  group's auth key.",
-        ] {
-            lines.push(Line::from(Span::styled(text, yellow)));
-        }
+        body.extend(
+            [
+                "  The auth key is saved in this device's vault again:",
+                "  the data password alone then opens it and gives the",
+                "  group's auth key.",
+            ]
+            .map(|text| (text.to_owned(), yellow)),
+        );
     }
     if let Some(reason) = enhanced_blocker(app) {
-        lines.push(Line::from(Span::styled(
-            format!("  {reason}"),
-            Style::default().fg(Color::Red),
-        )));
+        tail.push((format!("  {reason}"), red));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  y",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": yes   ", gray),
-        Span::styled(
-            "Esc/n",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": cancel", gray),
-    ]));
 
     let w = 62u16.min(area.width);
+    // inside the borders; every line is cut to it here, so nothing is
+    // cut at the edge and the row counts below are exact
+    let inner = usize::from(w.saturating_sub(2));
+    let rows = usize::from(area.height.saturating_sub(2));
+    let wrap = |items: &[(String, Style)]| -> Vec<Line<'static>> {
+        items
+            .iter()
+            .flat_map(|(text, style)| {
+                wrap_to_width(text, inner)
+                    .into_iter()
+                    .map(|piece| Line::from(Span::styled(piece.to_owned(), *style)))
+            })
+            .collect()
+    };
+    let (head, body, tail) = (wrap(&head), wrap(&body), wrap(&tail));
+    let help = |more: bool| -> Vec<Line<'static>> {
+        let more = if more { "   Up/Down: more" } else { "" };
+        let plain = format!("  y: yes   Esc/n: cancel{more}");
+        if plain.chars().count() > inner {
+            return wrap(&[(plain, gray)]);
+        }
+        vec![Line::from(vec![
+            Span::styled(
+                "  y",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(": yes   ", gray),
+            Span::styled(
+                "Esc/n",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(": cancel{more}"), gray),
+        ])]
+    };
+
+    let fixed = head.len().saturating_add(tail.len());
+    let help_plain = help(false);
+    let help_more = help(true);
+    // rows left for the explanation without the blank lines, and with the
+    // scroll hint
+    let room_plain = rows.saturating_sub(fixed.saturating_add(help_plain.len()));
+    let room = rows.saturating_sub(fixed.saturating_add(help_more.len()));
+
+    let mut lines = Vec::new();
+    if body.len() <= room_plain {
+        app.enhanced_cramped = false;
+        app.enhanced_scroll = 0;
+        // blank lines above and before the keys, where there is room
+        let blanks = room_plain.saturating_sub(body.len()) >= 2;
+        if blanks {
+            lines.push(Line::from(""));
+        }
+        lines.extend(head);
+        lines.extend(body);
+        lines.extend(tail);
+        if blanks {
+            lines.push(Line::from(""));
+        }
+        lines.extend(help_plain);
+    } else if room > 0 {
+        // the explanation scrolls, the rest stays put
+        app.enhanced_cramped = false;
+        let last = to_u16(body.len().saturating_sub(room));
+        app.enhanced_scroll = app.enhanced_scroll.min(last);
+        lines.extend(head);
+        lines.extend(
+            body.into_iter()
+                .skip(usize::from(app.enhanced_scroll))
+                .take(room),
+        );
+        lines.extend(tail);
+        lines.extend(help_more);
+    } else {
+        // the warning can't be shown: y waits for a bigger terminal
+        app.enhanced_cramped = true;
+        lines.extend(wrap(&[
+            (
+                "  Too small to show it all: enlarge the terminal.".to_owned(),
+                red,
+            ),
+            ("  Esc/n: cancel".to_owned(), gray),
+        ]));
+    }
+
     let h = to_u16(lines.len().saturating_add(2)).min(area.height);
     let popup = centered_rect(area, w, h);
 

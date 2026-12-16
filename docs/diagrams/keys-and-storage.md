@@ -40,7 +40,7 @@ flowchart TB
         r1["a_key, d_key, a_salt, d_salt,<br/>DEK, identity seed, peers"]
     end
     subgraph kc["OS keychain (macOS, device only, never synced)"]
-        k2["data-key: d_key (32)<br/>only with automatic login,<br/>never in Enhanced mode"]
+        k2["data-key: d_key (32)<br/>only with automatic login,<br/>never written in Enhanced mode<br/>(a leftover is removed after UnlockBoth)"]
     end
     subgraph file["vault.bin (0600, private dir)"]
         f0["header (plain, authenticated):<br/>CESAVLT\0 || 0x03 || mode ||<br/>a_salt || d_salt || storage salt"]
@@ -80,7 +80,7 @@ sequenceDiagram
 flowchart LR
     new["new password<br/>(UI asked 'are you sure?')"] --> kind{"which?"}
     kind -- pw1 --> a["a_key from the same a_salt<br/>Standard: re-seal with the new a_key<br/>Enhanced: new KEK, so a new DEK, re-seal"]
-    kind -- pw2 --> d["d_key from the same d_salt<br/>new KEK, so a new DEK, re-seal;<br/>auto-login: replace data-key"]
+    kind -- pw2 --> d["d_key from the same d_salt<br/>new KEK, so a new DEK, re-seal;<br/>auto-login (Standard only): replace data-key;<br/>Enhanced: data-key never written"]
     a --> saved["saved first, kept second"]
     d --> saved
     saved --> net{"networking running<br/>(Sync on)?"}
@@ -92,14 +92,14 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    req["SetEnhanced(on)"] --> open{"vault open<br/>and unlocked?"}
+    req["SetEnhanced(on / off)"] --> open{"vault open<br/>and unlocked?"}
     open -- no --> refused["Locked / NotSaved"]
     open -- yes --> same{"already<br/>that mode?"}
     same -- yes --> done["Done, nothing written"]
     same -- no --> auto{"turning on and<br/>automatic login on?"}
     auto -- yes --> conflict["AutoLoginConflict<br/>(the TUI always sends automatic login off first)"]
-    auto -- no --> kc{"turning on and<br/>a keychain here?"}
-    kc -- yes --> del{"remove the automatic-login key<br/>(missing is fine)"}
+    auto -- no --> kc{"a keychain here?<br/>(on or off)"}
+    kc -- yes --> del{"remove the automatic-login key<br/>(missing is fine; off: a leftover<br/>must not open Standard at the next start)"}
     del -- failed --> storage["StorageFailed, nothing changed"]
     del -- ok --> rewrap
     kc -- no --> rewrap["new header (mode byte), KEK for the new mode,<br/>a NEW DEK wrapped under it, re-seal with / without a_key"]

@@ -576,8 +576,9 @@ pub fn data_dir() -> Result<PathBuf, VaultErrors> {
 /// private: a directory someone else made or opened up is refused. Every
 /// directory of ours on the path has its parent fsynced on every call (see
 /// [`prepare_dir_with`]), so a vault written into it right after can't
-/// vanish with its directory in a power cut; a failed sync is an error
-/// (nothing is stored yet).
+/// vanish with its directory in a power cut. A failed sync is an error for
+/// a directory this call created, and only a warning for one that was
+/// already there, so an existing vault stays readable.
 pub fn prepare_dir(dir: &Path) -> Result<PathBuf, VaultErrors> {
     prepare_dir_with(dir, sync_dir)
 }
@@ -588,12 +589,33 @@ pub fn prepare_dir(dir: &Path) -> Result<PathBuf, VaultErrors> {
 /// its parent fsynced on every call, not only the ones this call created:
 /// a directory left by an earlier attempt whose sync failed is made
 /// durable too. Directories we didn't create are never ours, so this
-/// covers every entry we could have made. Any failed sync is an error.
+/// covers every entry we could have made.
+///
+/// A failed sync of a directory this call created is an error: nothing is
+/// stored in it yet, and it must be on disk before the first save. A failed
+/// sync of a directory that was already there only logs a warning: it may
+/// hold the vault, and refusing it would make the daemon look fresh (e.g.
+/// an ancestor that is searchable but not readable, `0100`, can't be opened
+/// for the fsync while the vault below it reads fine). The trade-off: a
+/// directory left by an earlier attempt whose sync failed, and whose sync
+/// fails again now, is used without proof that its entry is on disk; the
+/// filesystem normally commits it on its own within seconds, and every
+/// later call tries the sync again.
 fn prepare_dir_with(
     dir: &Path,
     sync: impl Fn(&Path) -> Result<(), VaultErrors>,
 ) -> Result<PathBuf, VaultErrors> {
     use std::os::unix::fs::DirBuilderExt;
+
+    // missing before this call, so created by it (or by a racing process,
+    // which only makes us stricter)
+    let created: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|d| {
+            std::fs::symlink_metadata(d).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect();
 
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|_| VaultErrors::Io)?;
@@ -609,7 +631,17 @@ fn prepare_dir_with(
 
     for own in own_dirs(dir) {
         let parent = own.parent().ok_or(VaultErrors::Io)?;
-        sync(parent)?;
+        match sync(parent) {
+            Ok(()) => {}
+            // new and still empty: must be durable before the first save
+            Err(e) if created.iter().any(|c| c == own) => return Err(e),
+            // already there and maybe holding the vault: keep it readable
+            Err(e) => warn!(
+                error = %e,
+                dir = %own.display(),
+                "syncing the parent of an existing directory failed: a power cut might lose it"
+            ),
+        }
     }
 
     Ok(dir.to_path_buf())
@@ -1376,7 +1408,7 @@ mod tests {
     /// Test that prepare_dir fsyncs the parent of every directory of ours
     /// on the path, every time: also a directory left behind by an earlier
     /// attempt (it exists, but its entry was never synced), and that a
-    /// failed sync is an error
+    /// failed sync of a directory that was already there only warns
     #[test]
     fn test_prepare_dir_syncs_own_dirs() {
         use std::cell::RefCell;
@@ -1410,7 +1442,29 @@ mod tests {
             assert!(calls.borrow().contains(parent), "{parent:?} not synced");
         }
 
-        // a failed sync: not ready
+        // a failed sync of a directory that was already there: still ready
+        let failing = |d: &Path| {
+            if d == base.join("a") {
+                Err(VaultErrors::Io)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(prepare_dir_with(&dir, failing).unwrap(), dir);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Test that a failed sync is an error for a directory this call
+    /// created, also when the synced parent itself was already there
+    #[test]
+    fn test_prepare_dir_new_dir_sync_failure() {
+        let base = std::env::temp_dir().join(format!("cesa-vault-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        let dir = base.join("a").join("data");
+
+        // "a" was there, "data" is new: its entry in "a" must be synced
         let failing = |d: &Path| {
             if d == base.join("a") {
                 Err(VaultErrors::Io)
@@ -1419,6 +1473,43 @@ mod tests {
             }
         };
         assert_eq!(prepare_dir_with(&dir, failing).err(), Some(VaultErrors::Io));
+
+        // a new ancestor too
+        let dir = base.join("b").join("data");
+        let failing = |d: &Path| {
+            if d == base {
+                Err(VaultErrors::Io)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(prepare_dir_with(&dir, failing).err(), Some(VaultErrors::Io));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Test that an existing data directory under an ancestor that can be
+    /// searched but not read (so not opened for the fsync) is still ready,
+    /// and the vault in it readable
+    #[test]
+    fn test_prepare_dir_unreadable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("cesa-vault-0100-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("a").join("data");
+        prepare_dir(&dir).unwrap();
+        write_file_atomic(&vault_path(&dir), b"vault").unwrap();
+
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(base.join("a"), mode(0o100)).unwrap();
+        let prepared = prepare_dir(&dir);
+        let read = read_file(&vault_path(&dir));
+        std::fs::set_permissions(base.join("a"), mode(0o700)).unwrap();
+
+        assert_eq!(prepared.unwrap(), dir);
+        assert_eq!(read.unwrap().as_deref(), Some(&b"vault"[..]));
 
         std::fs::remove_dir_all(&base).unwrap();
     }

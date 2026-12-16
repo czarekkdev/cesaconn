@@ -128,6 +128,7 @@ pub(super) fn handle_settings_enter(app: &mut App) {
     let kind = app.active_settings().get(idx).map(|s| s.kind.clone());
     match kind {
         Some(SettingKind::Recommended(on)) => {
+            app.enhanced_scroll = 0;
             app.active_popup = ActivePopup::ConfirmEnhanced(!on);
             return;
         }
@@ -162,7 +163,9 @@ pub(super) fn handle_settings_enter(app: &mut App) {
         if !currently_on && has_warning {
             app.active_popup = ActivePopup::SecurityWarning { idx };
         } else if is_auto_login(app, idx) {
-            // turning it off: the daemon deletes d_key from the keychain
+            // turning it off: the daemon deletes d_key from the keychain;
+            // its own answer says what happened from now on
+            app.enhanced_unsettled = false;
             app.outbox.push(Command::SetAutoLogin(false));
             app.push_log("[ INFO] Turning automatic login off");
         } else if is_sync(app, idx) {
@@ -430,35 +433,47 @@ pub(super) fn enhanced_blocker(app: &App) -> Option<&'static str> {
 /// y: turn Enhanced security on (automatic login off first, the two
 /// can't both be on: always sent where there is a keychain, since a change
 /// sent a moment ago may not be in the status yet) or off, unless the
-/// daemon would refuse (the popup says why and stays open); anything that
-/// cancels: nothing changes.
+/// daemon would refuse or the popup is too small to show its warning (it
+/// says why and stays open); Up / Down scroll its explanation; anything
+/// that cancels: nothing changes.
 pub(super) fn handle_confirm_enhanced_input(app: &mut App, code: KeyCode, on: bool) {
     match code {
-        KeyCode::Char('y') | KeyCode::Char('Y') if enhanced_blocker(app).is_some() => {}
+        KeyCode::Char('y') | KeyCode::Char('Y')
+            if enhanced_blocker(app).is_some() || app.enhanced_cramped => {}
         KeyCode::Char('y') | KeyCode::Char('Y') => {
-            app.enhanced_steps = EnhancedOnSteps::Idle;
-            if on && keychain_here(app) {
-                // sent in order by the one link worker, so it also wins over
-                // a "turn automatic login on" still on its way
-                app.outbox.push(Command::SetAutoLogin(false));
-                // both answers together say what changed
-                app.enhanced_steps = EnhancedOnSteps::AwaitAutoLoginOff;
-            }
-            app.outbox.push(Command::SetEnhanced(on));
+            // a new try: its own answer says what happened
+            app.enhanced_unsettled = false;
+            app.outbox.push(if on && keychain_here(app) {
+                // one command, both steps in order on the one link worker:
+                // it also wins over a "turn automatic login on" on its way
+                Command::EnhancedOn
+            } else {
+                Command::SetEnhanced(on)
+            });
             app.push_log(if on {
                 "[ INFO] Turning Enhanced security on"
             } else {
                 "[ WARN] Turning Enhanced security off: the auth key goes back into the vault"
             });
-            app.enhanced_notice = None;
-            app.active_popup = ActivePopup::None;
+            close_enhanced_popup(app);
         }
-        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-            app.enhanced_notice = None;
-            app.active_popup = ActivePopup::None;
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.enhanced_scroll = app.enhanced_scroll.saturating_sub(1);
         }
+        KeyCode::Down | KeyCode::Char('j') => {
+            // the drawing stops it at the end
+            app.enhanced_scroll = app.enhanced_scroll.saturating_add(1);
+        }
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => close_enhanced_popup(app),
         _ => {}
     }
+}
+
+/// Closes the Enhanced popup with its notice, scrolled back to the top.
+fn close_enhanced_popup(app: &mut App) {
+    app.enhanced_notice = None;
+    app.enhanced_scroll = 0;
+    app.active_popup = ActivePopup::None;
 }
 
 /// The unlock prompt: Enter sends the data password exactly as typed
@@ -876,6 +891,7 @@ pub(super) fn handle_security_warning_input(app: &mut App, code: KeyCode, idx: u
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             if is_auto_login(app, idx) {
                 // the daemon decides; the switch follows its status
+                app.enhanced_unsettled = false;
                 app.outbox.push(Command::SetAutoLogin(true));
                 app.push_log(
                     "[ WARN] Turning automatic login on: your data key goes to the OS keychain",

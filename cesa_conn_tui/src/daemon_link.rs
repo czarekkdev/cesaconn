@@ -48,6 +48,9 @@ pub enum Command {
     SetAutoLogin(bool),
     /// Turn Enhanced security on (both passwords at every start) or off.
     SetEnhanced(bool),
+    /// Turn Enhanced security on with automatic login off first: both
+    /// requests, in that order, and one answer for the two.
+    EnhancedOn,
     /// Turn networking on or off (saved by the daemon).
     SetSync(bool),
     /// Turn clipboard sync on or off (saved by the daemon).
@@ -101,6 +104,11 @@ pub enum LinkEvent {
     EnhancedSet {
         on: bool,
         result: Result<(), IpcErrors>,
+    },
+    /// Answer to [`Command::EnhancedOn`]: what each of its two requests got.
+    EnhancedOnSet {
+        auto_login_off: Result<(), IpcErrors>,
+        enhanced: Result<(), IpcErrors>,
     },
     /// Answer to [`Command::SetSync`].
     SyncSet {
@@ -219,6 +227,18 @@ async fn run_command(socket: Option<&PathBuf>, command: Command) -> LinkEvent {
             on,
             result: send_done(socket, Request::SetEnhanced(on)).await,
         },
+        // one command for both, so no other request's answer (a manual
+        // "automatic login off" sent just before) is taken for these
+        Command::EnhancedOn => {
+            let auto_login_off = send_done(socket, Request::SetAutoLogin(false)).await;
+            // sent whatever that got: the daemon refuses it while automatic
+            // login is still on, and the key is never put back from here
+            let enhanced = send_done(socket, Request::SetEnhanced(true)).await;
+            LinkEvent::EnhancedOnSet {
+                auto_login_off,
+                enhanced,
+            }
+        }
         Command::SetAutoLogin(on) => LinkEvent::AutoLoginSet {
             on,
             result: send_done(socket, Request::SetAutoLogin(on)).await,
@@ -313,6 +333,7 @@ async fn send(socket: Option<&PathBuf>, request: &Request) -> Result<Response, I
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cesa_conn_system::ipc::DaemonError;
     use zeroize::Zeroizing;
 
     /// Test that a missing daemon is reported, not hung on
@@ -376,7 +397,7 @@ mod tests {
             rt.block_on(async move {
                 let listener = UnixListener::bind(&server_path).unwrap();
 
-                for _ in 0..19 {
+                for _ in 0..21 {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let body = ipc::read_frame(&mut stream).await.unwrap();
 
@@ -485,6 +506,24 @@ mod tests {
                 result: Ok(())
             }
         );
+        assert!(matches!(
+            Request::decode(&seen_rx.recv().unwrap()),
+            Some(Request::SetEnhanced(true))
+        ));
+
+        // Enhanced on: automatic login off first, then Enhanced, one answer
+        assert!(link.send(Command::EnhancedOn));
+        assert_eq!(
+            wait_for_event(&link),
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Ok(()),
+                enhanced: Ok(())
+            }
+        );
+        assert!(matches!(
+            Request::decode(&seen_rx.recv().unwrap()),
+            Some(Request::SetAutoLogin(false))
+        ));
         assert!(matches!(
             Request::decode(&seen_rx.recv().unwrap()),
             Some(Request::SetEnhanced(true))
@@ -629,6 +668,91 @@ mod tests {
             Request::decode(&seen_rx.recv().unwrap()),
             Some(Request::ResetDevice)
         ));
+
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Test that Enhanced on is one command: automatic login off, then
+    /// Enhanced, in that order, each answer in its own field; a manual
+    /// "automatic login off" sent just before gets its own answer and
+    /// none of the command's
+    #[cfg(unix)]
+    #[test]
+    fn test_enhanced_on_is_one_command() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("cesa-tui-enh-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ipc::prepare_socket_dir(&dir).unwrap();
+
+        // the manual off is refused, the command's off goes through, then
+        // Enhanced can't be saved
+        let answers = [
+            Response::encode_error(DaemonError::Internal),
+            Response::Done.encode(),
+            Response::encode_error(DaemonError::StorageFailed),
+        ];
+        let (seen_tx, seen_rx) = mpsc::channel::<Vec<u8>>();
+        let server_path = path.clone();
+        let server = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = UnixListener::bind(&server_path).unwrap();
+                for answer in answers {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let body = ipc::read_frame(&mut stream).await.unwrap();
+                    seen_tx.send(body.to_vec()).unwrap();
+                    ipc::write_frame(&mut stream, &answer).await.unwrap();
+                }
+            });
+        });
+        for _ in 0..2000 {
+            if path.exists() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(path.exists(), "fake daemon didn't start");
+
+        let link = DaemonLink::spawn_with(Some(path)).unwrap();
+        assert!(link.send(Command::SetAutoLogin(false)));
+        assert!(link.send(Command::EnhancedOn));
+        assert_eq!(
+            wait_for_event(&link),
+            LinkEvent::AutoLoginSet {
+                on: false,
+                result: Err(IpcErrors::Daemon(DaemonError::Internal)),
+            }
+        );
+        assert_eq!(
+            wait_for_event(&link),
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Ok(()),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            }
+        );
+
+        let sent: Vec<_> = (0..3)
+            .map(|_| Request::decode(&seen_rx.recv().unwrap()).unwrap())
+            .collect();
+        assert!(matches!(
+            sent.as_slice(),
+            [
+                Request::SetAutoLogin(false),
+                Request::SetAutoLogin(false),
+                Request::SetEnhanced(true)
+            ]
+        ));
+        // never "automatic login on" to put the key back
+        assert!(
+            !sent
+                .iter()
+                .any(|r| matches!(r, Request::SetAutoLogin(true)))
+        );
 
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

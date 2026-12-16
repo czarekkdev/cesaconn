@@ -32,5 +32,5 @@ flowchart LR
     st -- "pending_pairings > 0" --> pp["PendingPairing<br/>(id, code, name)"]
     pp --> ans["AnswerPairing(id, code, y/n)"]
     st -- "locked, no wait" --> unlock["Unlock prompt, once per locked spell:<br/>data password (Standard) or<br/>auth then data password (Enhanced)"]
-    st -- "locked, vault outdated" --> outdated["notice: reset this device,<br/>then join again (no password field)"]
+    st -- "locked, vault outdated" --> outdated["notice: reset this device,<br/>then join again (no password field);<br/>a valid backup restored meanwhile:<br/>Status rechecks the file, unlock prompt"]
 ```

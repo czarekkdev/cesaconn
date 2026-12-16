@@ -143,8 +143,11 @@ impl Daemon {
             }
         }
 
+        // Enhanced keeps no key anywhere: there `auto_login` only flags a
+        // leftover to remove, never a key to write
         if let KeyKind::Data = kind
             && auto_login
+            && header.mode == Mode::Standard
         {
             let store = storage.store.clone();
             let d_key = Zeroizing::new(*key);
@@ -309,17 +312,7 @@ impl Daemon {
         // a UI told NeedsBothPasswords (or BadRequest) asks with the right
         // prompt next, and a vault restored or replaced since the start is
         // judged by what is on disk now, not by what the start saw
-        {
-            let mut keys = self.keys.write().await;
-            if keys.locked {
-                keys.outdated = matches!(header, Err(VaultErrors::Outdated));
-                if let Ok(header) = &header {
-                    keys.locked_enhanced = header.mode == Mode::Enhanced;
-                } else if keys.outdated {
-                    keys.locked_enhanced = false;
-                }
-            }
-        }
+        self.keys.write().await.follow_header(&header);
         let header = header.map_err(|e| match e {
             VaultErrors::Outdated => DaemonError::VaultOutdated,
             other => storage_error(other),
@@ -327,7 +320,9 @@ impl Daemon {
         Ok((header, file))
     }
 
-    /// Opens the saved vault with the data password (Standard mode).
+    /// Opens the saved vault with the data password (Standard mode). Once
+    /// open, automatic login is shown as the keychain has it
+    /// ([`Daemon::refresh_auto_login`]).
     pub(super) async fn unlock(&self, update: PasswordUpdate) -> Result<(), DaemonError> {
         let (header, file) = self.locked_file().await?;
         if header.mode == Mode::Enhanced {
@@ -338,13 +333,43 @@ impl Daemon {
         let d_key = self.derive(update, header.d_salt.clone()).await?;
         let result = self.open_file(&file, DataKey::new(d_key), None).await;
         self.count_unlock(&result).await;
+        if result.is_ok() {
+            self.refresh_auto_login().await;
+        }
         result
+    }
+
+    /// After the data password opened a Standard vault, whatever the start
+    /// saw (it reads no key for an Enhanced or outdated file): shows
+    /// automatic login as on exactly when the keychain holds a key, so a
+    /// key kept from the user's earlier opt-in can't log in at the next
+    /// start while shown as off. Only reads: that key is the user's own
+    /// and stays. A keychain that can't answer leaves the shown state.
+    async fn refresh_auto_login(&self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+
+        // only whether it exists leaves the task; the key is wiped there
+        let store = storage.store.clone();
+        let found = blocking(move || store.get(Item::DataKey).map(|key| key.is_some())).await;
+        match found {
+            Ok(Ok(exists)) => self.keys.write().await.auto_login = exists,
+            // no keychain on this platform: nothing to show
+            Ok(Err(KeychainErrors::Unsupported)) => {}
+            Ok(Err(e)) => warn!(
+                error = %e,
+                "keychain unavailable: can't check for an automatic-login key, shown as before"
+            ),
+            Err(_) => {}
+        }
     }
 
     /// Opens the saved vault with both passwords (Enhanced mode). Both are
     /// derived before anything is tried, so a wrong one doesn't show which
     /// of the two was wrong, and every attempt costs three Argon2 runs (one
-    /// per password, one for the KEK over both keys).
+    /// per password, one for the KEK over both keys). Once open, a leftover
+    /// automatic-login key is removed ([`Daemon::remove_enhanced_leftover`]).
     pub(super) async fn unlock_both(&self, passwords: JoinPasswords) -> Result<(), DaemonError> {
         let (header, file) = self.locked_file().await?;
         if header.mode != Mode::Enhanced {
@@ -358,7 +383,38 @@ impl Daemon {
             .open_file(&file, DataKey::new(d_key), Some(AuthKey::new(a_key)))
             .await;
         self.count_unlock(&result).await;
+        if result.is_ok() {
+            self.remove_enhanced_leftover().await;
+        }
         result
+    }
+
+    /// After both passwords opened an Enhanced vault, whatever the start
+    /// saw (a vault restored since is covered too): removes an
+    /// automatic-login key left in the keychain, since Enhanced keeps no
+    /// key anywhere. Only now: the mode was proven by opening the vault,
+    /// an unauthenticated header never deletes a credential. Automatic
+    /// login is shown as off only once the removal is confirmed; a failed
+    /// one shows it as on, so the user can turn it off.
+    async fn remove_enhanced_leftover(&self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+
+        // removed unread (removing a missing key is not an error), so a
+        // keychain that refuses reads can't hide one
+        let store = storage.store.clone();
+        match blocking(move || store.delete(Item::DataKey)).await {
+            Ok(Ok(())) => self.keys.write().await.auto_login = false,
+            // nothing can be in a keychain this platform doesn't have
+            Ok(Err(KeychainErrors::Unsupported)) => {}
+            _ => {
+                self.keys.write().await.auto_login = true;
+                error!(
+                    "removing a possible automatic-login key failed with Enhanced security on: automatic login shown as on, turn it off when the keychain works"
+                );
+            }
+        }
     }
 
     /// Counts a wrong password (the unlock delay), or clears the count.
@@ -543,9 +599,12 @@ impl Daemon {
     /// longer stored) or off. A new DEK is made, wrapped under the new KEK,
     /// and the whole file re-sealed with the new header, so the file on
     /// disk is always in exactly one mode, and the DEK of an older copy of
-    /// the file doesn't open the new one. Refused while automatic login is
-    /// on; turning it on first removes any automatic-login key the daemon
-    /// may not know about (refused if that removal fails).
+    /// the file doesn't open the new one. Turning it on is refused while
+    /// automatic login is on. Either way any automatic-login key the
+    /// daemon may not know about is removed first, and the switch is
+    /// refused if that removal fails: turning it on, Enhanced keeps no key;
+    /// turning it off, a leftover would otherwise open the Standard vault
+    /// at the next start, and automatic login needs its own opt-in.
     pub(super) async fn set_enhanced(&self, on: bool) -> Result<(), DaemonError> {
         let Some(storage) = &self.storage else {
             return Err(DaemonError::NotSaved);
@@ -585,15 +644,17 @@ impl Daemon {
             copies
         };
 
-        // a keychain read refused at start leaves `auto_login` off even if
-        // a key is still there: Enhanced keeps no key anywhere, so remove
-        // it now (removing a missing key is not an error)
-        if on && storage.store.supported() {
+        // a key the daemon doesn't know about (a keychain read refused at
+        // start, an Enhanced start that never reads) is removed now, before
+        // the new mode is saved (removing a missing key is not an error)
+        if storage.store.supported() {
             let store = storage.store.clone();
             if let Err(e) = blocking(move || store.delete(Item::DataKey)).await? {
-                error!(error = %e, "Enhanced security not turned on: removing a possible automatic-login key failed");
+                error!(error = %e, on, "Enhanced security not changed: removing a possible automatic-login key failed");
                 return Err(DaemonError::StorageFailed);
             }
+            // gone for sure: not shown as on any more, whatever happens next
+            self.keys.write().await.auto_login = false;
         }
 
         let kek = self

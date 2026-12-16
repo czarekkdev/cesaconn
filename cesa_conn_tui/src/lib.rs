@@ -216,23 +216,25 @@ pub struct App {
     /// Why the last unlock failed, shown in red in the unlock prompt that
     /// opens again (a log line alone is easy to miss).
     unlock_error: Option<&'static str>,
-    /// Which answers of "Enhanced on, automatic login off first" are in.
-    enhanced_steps: EnhancedOnSteps,
-    /// Automatic login went off but Enhanced security didn't come on:
+    /// Enhanced security didn't change as asked (or only half of it did):
     /// shown in red in the Enhanced popup, which opens again for it.
-    enhanced_notice: Option<&'static [&'static str]>,
+    enhanced_notice: Option<EnhancedNotice>,
+    /// "Enhanced on" lost the answer to its automatic-login-off step and
+    /// Enhanced didn't come on: the next status says what happened.
+    enhanced_unsettled: bool,
+    /// How far the Enhanced popup's explanation is scrolled (a small
+    /// terminal; the warning and the keys never scroll away).
+    enhanced_scroll: u16,
+    /// The last draw couldn't show the Enhanced popup's warning and keys:
+    /// y is refused until it can (the popup says so in red).
+    enhanced_cramped: bool,
 }
 
-/// Turning Enhanced security on sends automatic login off first: two
-/// answers, one after the other, and only both say what changed.
+/// What the Enhanced popup says in red, and which way it asks (`on`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum EnhancedOnSteps {
-    /// Nothing to track.
-    Idle,
-    /// Automatic login off was sent with it: its answer comes first.
-    AwaitAutoLoginOff,
-    /// Enhanced on comes next; `auto_login_off` = automatic login went off.
-    AwaitEnhanced { auto_login_off: bool },
+struct EnhancedNotice {
+    on: bool,
+    lines: &'static [&'static str],
 }
 
 impl Default for App {
@@ -306,8 +308,10 @@ impl App {
             refresh_in_flight: false,
             unlock_asked: false,
             unlock_error: None,
-            enhanced_steps: EnhancedOnSteps::Idle,
             enhanced_notice: None,
+            enhanced_unsettled: false,
+            enhanced_scroll: 0,
+            enhanced_cramped: false,
         }
     }
 
@@ -2136,10 +2140,8 @@ mod tests {
         handle_settings_enter(&mut app);
         handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
         // automatic login off first even when the status says it is off
-        assert!(matches!(
-            app.outbox.as_slice(),
-            [Command::SetAutoLogin(false), Command::SetEnhanced(true)]
-        ));
+        // (one command: off, then on)
+        assert!(matches!(app.outbox.as_slice(), [Command::EnhancedOn]));
         // not shown on before the daemon says so
         assert_eq!(
             app.setting_mut(ENHANCED_LABEL).unwrap().kind,
@@ -2203,10 +2205,7 @@ mod tests {
         assert!(screen(&mut app).contains("Automatic login is turned off with it"));
 
         handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
-        assert!(matches!(
-            app.outbox.as_slice(),
-            [Command::SetAutoLogin(false), Command::SetEnhanced(true)]
-        ));
+        assert!(matches!(app.outbox.as_slice(), [Command::EnhancedOn]));
     }
 
     /// Test that without a keychain backend automatic login is shown as
@@ -2536,16 +2535,9 @@ mod tests {
         let mut app = confirm_enhanced_with_auto_login();
         handle_link_event(
             &mut app,
-            LinkEvent::AutoLoginSet {
-                on: false,
-                result: Ok(()),
-            },
-        );
-        handle_link_event(
-            &mut app,
-            LinkEvent::EnhancedSet {
-                on: true,
-                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Ok(()),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
             },
         );
         assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
@@ -2574,16 +2566,9 @@ mod tests {
         let mut app = confirm_enhanced_with_auto_login();
         handle_link_event(
             &mut app,
-            LinkEvent::AutoLoginSet {
-                on: false,
-                result: Ok(()),
-            },
-        );
-        handle_link_event(
-            &mut app,
-            LinkEvent::EnhancedSet {
-                on: true,
-                result: Err(IpcErrors::Timeout),
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Ok(()),
+                enhanced: Err(IpcErrors::Timeout),
             },
         );
         assert!(screen(&mut app).contains("isn't known yet"));
@@ -2599,59 +2584,52 @@ mod tests {
     }
 
     /// Test that the Enhanced notice never covers another popup (a typed
-    /// address is kept): it opens on the next refresh once that one closed
+    /// address is kept): it opens on the next refresh once that one closed,
+    /// for a half-done "on" and for a refused one alike
     #[test]
     fn test_enhanced_notice_waits_for_other_popup() {
-        let mut app = confirm_enhanced_with_auto_login();
-        app.active_popup = ActivePopup::DeviceAddress;
-        push_input(&mut app, '1');
-        handle_link_event(
-            &mut app,
-            LinkEvent::AutoLoginSet {
-                on: false,
-                result: Ok(()),
-            },
-        );
-        handle_link_event(
-            &mut app,
-            LinkEvent::EnhancedSet {
-                on: true,
-                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
-            },
-        );
-        assert_eq!(app.active_popup, ActivePopup::DeviceAddress);
-        assert_eq!(app.input_buf.as_str(), "1");
-
-        handle_address_input(&mut app, KeyCode::Esc);
-        handle_link_event(&mut app, status_event(unlocked_saved()));
-        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
-        assert!(screen(&mut app).contains("security stayed off"));
-    }
-
-    /// Test that the Enhanced notice is not shown when automatic login
-    /// stayed on (its own error says so) or when Enhanced came on
-    #[test]
-    fn test_enhanced_notice_only_when_half_done() {
-        for (auto_off, enhanced) in [
+        for (auto_login_off, words) in [
+            (Ok(()), "security stayed off"),
             (
                 Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
-                Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+                "the vault couldn't be saved",
             ),
+        ] {
+            let mut app = confirm_enhanced_with_auto_login();
+            app.active_popup = ActivePopup::DeviceAddress;
+            push_input(&mut app, '1');
+            handle_link_event(
+                &mut app,
+                LinkEvent::EnhancedOnSet {
+                    auto_login_off,
+                    enhanced: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+                },
+            );
+            assert_eq!(app.active_popup, ActivePopup::DeviceAddress);
+            assert_eq!(app.input_buf.as_str(), "1");
+
+            handle_address_input(&mut app, KeyCode::Esc);
+            handle_link_event(&mut app, status_event(unlocked_saved()));
+            assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+            assert!(screen(&mut app).contains(words));
+        }
+    }
+
+    /// Test that no Enhanced notice is shown when Enhanced came on, whatever
+    /// the automatic-login step got
+    #[test]
+    fn test_enhanced_notice_none_when_on() {
+        for (auto_off, enhanced) in [
+            (Err(IpcErrors::Timeout), Ok(())),
+            (Err(IpcErrors::Daemon(DaemonError::StorageFailed)), Ok(())),
             (Ok(()), Ok(())),
         ] {
             let mut app = confirm_enhanced_with_auto_login();
             handle_link_event(
                 &mut app,
-                LinkEvent::AutoLoginSet {
-                    on: false,
-                    result: auto_off,
-                },
-            );
-            handle_link_event(
-                &mut app,
-                LinkEvent::EnhancedSet {
-                    on: true,
-                    result: enhanced,
+                LinkEvent::EnhancedOnSet {
+                    auto_login_off: auto_off,
+                    enhanced,
                 },
             );
             assert_eq!(app.enhanced_notice, None);
@@ -2713,6 +2691,36 @@ mod tests {
                 "y: yes   Esc/n: cancel",
             ),
             (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(ON_AUTO_LOGIN_NOTICE),
+                "Not turned on: automatic login couldn't be turned off (see the log). y: try again.",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(ON_STORAGE_NOTICE),
+                "Not turned on: the vault couldn't be saved (see the log).",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(ON_REFUSED_NOTICE),
+                "Not turned on: the daemon refused it (see the log).",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(ON_UNKNOWN_NOTICE),
+                "No answer: whether Enhanced security came on isn't known yet. See Settings.",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
+                ActivePopup::ConfirmEnhanced(true),
+                Some(ON_AUTO_UNKNOWN_NOTICE),
+                "Not turned on. Whether automatic login went off isn't known yet: see Settings.",
+                "y: yes   Esc/n: cancel",
+            ),
+            (
                 ActivePopup::VaultOutdated,
                 None,
                 "The saved keys are from an older CesaConn version and can't be opened by this one.",
@@ -2728,7 +2736,7 @@ mod tests {
             for width in [60u16, 80, 120] {
                 let mut app = App::new();
                 app.active_popup = popup.clone();
-                app.enhanced_notice = notice;
+                app.enhanced_notice = notice.map(|lines| EnhancedNotice { on: true, lines });
                 let rows = rows_at(&mut app, width);
                 let all = rows.join(" ");
                 let words: Vec<&str> = all.split_whitespace().collect();
@@ -2775,11 +2783,7 @@ mod tests {
         handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
         assert!(matches!(
             app.outbox.as_slice(),
-            [
-                Command::SetAutoLogin(true),
-                Command::SetAutoLogin(false),
-                Command::SetEnhanced(true)
-            ]
+            [Command::SetAutoLogin(true), Command::EnhancedOn]
         ));
 
         let mut app = App::new();
@@ -3052,5 +3056,473 @@ mod tests {
         assert_eq!(app.active_popup, ActivePopup::UnlockBoth(JoinStep::Auth));
         assert!(app.input_buf.is_empty());
         assert!(app.outbox.is_empty());
+    }
+
+    /// Test that a manual "automatic login off" sent from Settings just
+    /// before confirming Enhanced never takes the confirmation's answer:
+    /// its refusal changes nothing, and the confirmation's own answers
+    /// (off went through, Enhanced refused) give the half-done notice
+    #[test]
+    fn test_enhanced_answer_not_taken_by_manual_off() {
+        let mut app = App::new();
+        handle_link_event(
+            &mut app,
+            status_event(Status {
+                auto_login: true,
+                ..unlocked_saved()
+            }),
+        );
+        app.outbox.clear();
+        select(&mut app, AUTO_LOGIN_LABEL);
+        handle_settings_enter(&mut app);
+        select(&mut app, ENHANCED_LABEL);
+        handle_settings_enter(&mut app);
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
+        assert!(matches!(
+            app.outbox.as_slice(),
+            [Command::SetAutoLogin(false), Command::EnhancedOn]
+        ));
+
+        handle_link_event(
+            &mut app,
+            LinkEvent::AutoLoginSet {
+                on: false,
+                result: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            },
+        );
+        assert_eq!(app.enhanced_notice, None);
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Ok(()),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+            },
+        );
+        assert_eq!(
+            app.enhanced_notice,
+            Some(EnhancedNotice {
+                on: true,
+                lines: HALF_DONE_NOTICE
+            })
+        );
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|c| matches!(c, Command::SetAutoLogin(true)))
+        );
+    }
+
+    /// Test that a lost answer to the automatic-login-off step is unknown,
+    /// not a refusal: the popup says so until a status tells; automatic
+    /// login still on waits, off with Enhanced still off gives the
+    /// half-done notice, Enhanced on settles it quietly; a refusal the
+    /// daemon answered never waits, and a new automatic-login change from
+    /// the user ends the wait; the key is never put back
+    #[test]
+    fn test_lost_auto_login_off_answer_settled_by_status() {
+        let both_off = Status {
+            auto_login: false,
+            ..unlocked_saved()
+        };
+        let still_on = Status {
+            auto_login: true,
+            ..unlocked_saved()
+        };
+        let auto_unknown = Some(EnhancedNotice {
+            on: true,
+            lines: ON_AUTO_UNKNOWN_NOTICE,
+        });
+
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Timeout),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        assert_eq!(app.enhanced_notice, auto_unknown);
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        assert!(screen(&mut app).contains("off isn't known yet"));
+        assert!(app.logs.iter().any(|l| l.contains("isn't known yet")));
+        // the removal may still be running: wait, still unknown
+        handle_link_event(&mut app, status_event(still_on));
+        assert_eq!(app.enhanced_notice, auto_unknown);
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        handle_link_event(&mut app, status_event(both_off));
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+        assert!(screen(&mut app).contains("security stayed off"));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.contains("Enhanced security stayed off"))
+        );
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|c| matches!(c, Command::SetAutoLogin(true)))
+        );
+
+        // both answers lost, Enhanced came on: nothing to report
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::FailedToRead),
+                enhanced: Err(IpcErrors::Timeout),
+            },
+        );
+        assert!(screen(&mut app).contains("whether Enhanced security came on"));
+        handle_link_event(
+            &mut app,
+            status_event(Status {
+                enhanced: true,
+                ..both_off
+            }),
+        );
+        assert_eq!(app.enhanced_notice, None);
+        assert!(!app.enhanced_unsettled);
+        assert_eq!(app.active_popup, ActivePopup::None);
+
+        // the daemon refused the off itself: automatic login stayed on,
+        // said at once, nothing waits for a status (no half-done)
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        handle_link_event(&mut app, status_event(both_off));
+        assert_eq!(
+            app.enhanced_notice,
+            Some(EnhancedNotice {
+                on: true,
+                lines: ON_AUTO_LOGIN_NOTICE
+            })
+        );
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+
+        // the user closes the notice and changes automatic login meanwhile
+        // (here: off again from Settings): that change's own answer
+        // counts, nothing half-done
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Timeout),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        handle_link_event(&mut app, status_event(still_on));
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('n'), true);
+        select(&mut app, AUTO_LOGIN_LABEL);
+        handle_settings_enter(&mut app);
+        assert!(!app.enhanced_unsettled);
+        handle_link_event(&mut app, status_event(both_off));
+        assert_eq!(app.enhanced_notice, None);
+        assert_eq!(app.active_popup, ActivePopup::None);
+
+        // ...or on, through its warning, before any status came
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Timeout),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('n'), true);
+        app.setting_mut(AUTO_LOGIN_LABEL).unwrap().kind = SettingKind::Bool(false);
+        select(&mut app, AUTO_LOGIN_LABEL);
+        handle_settings_enter(&mut app);
+        let ActivePopup::SecurityWarning { idx } = app.active_popup.clone() else {
+            panic!("no automatic-login warning");
+        };
+        handle_security_warning_input(&mut app, KeyCode::Char('y'), idx);
+        assert!(!app.enhanced_unsettled);
+        handle_link_event(&mut app, status_event(both_off));
+        assert_eq!(app.enhanced_notice, None);
+        assert_eq!(app.active_popup, ActivePopup::None);
+    }
+
+    /// Test that a refused "Enhanced off" is told in its popup (opened
+    /// again, red reason): the keychain kept the old automatic-login key
+    /// (StorageFailed), another refusal, or a lost answer that goes away
+    /// once the status says it went off; never only in the log
+    #[test]
+    fn test_enhanced_off_refusal_shown_in_popup() {
+        let enhanced_on = Status {
+            enhanced: true,
+            ..unlocked_saved()
+        };
+        for (error, words) in [
+            (
+                IpcErrors::Daemon(DaemonError::StorageFailed),
+                "couldn't be removed from the keychain",
+            ),
+            (
+                IpcErrors::Daemon(DaemonError::Internal),
+                "The daemon refused it",
+            ),
+            (IpcErrors::Timeout, "isn't known yet"),
+        ] {
+            let mut app = App::new();
+            handle_link_event(&mut app, status_event(enhanced_on));
+            select(&mut app, ENHANCED_LABEL);
+            handle_settings_enter(&mut app);
+            handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), false);
+            assert!(matches!(
+                app.outbox.last(),
+                Some(Command::SetEnhanced(false))
+            ));
+            assert_eq!(app.active_popup, ActivePopup::None);
+
+            handle_link_event(
+                &mut app,
+                LinkEvent::EnhancedSet {
+                    on: false,
+                    result: Err(error),
+                },
+            );
+            assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(false));
+            let shown = screen(&mut app);
+            assert!(shown.contains(words), "{error:?}: {words} not shown");
+            // still on: the reason stays
+            handle_link_event(&mut app, status_event(enhanced_on));
+            assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(false));
+            // it went off after all: nothing to report
+            handle_link_event(&mut app, status_event(unlocked_saved()));
+            assert_eq!(app.active_popup, ActivePopup::None);
+            assert_eq!(app.enhanced_notice, None);
+        }
+        assert!(
+            confirm_off_log(DaemonError::StorageFailed)
+                .contains("couldn't be removed from the keychain")
+        );
+    }
+
+    /// Test that every failed "Enhanced on" with automatic login not off
+    /// is told in its popup (opened again, red reason), whether it came
+    /// through the two-step command or alone (no keychain): automatic login
+    /// stayed on, the vault wasn't saved, another refusal, or a lost answer
+    /// that goes away once the status says it came on; never only in the
+    /// log, and nothing is put back in the keychain
+    #[test]
+    fn test_enhanced_on_refusal_shown_in_popup() {
+        let cases = [
+            (
+                IpcErrors::Daemon(DaemonError::AutoLoginConflict),
+                ON_AUTO_LOGIN_NOTICE,
+                "automatic login couldn't be",
+            ),
+            (
+                IpcErrors::Daemon(DaemonError::StorageFailed),
+                ON_STORAGE_NOTICE,
+                "the vault couldn't be saved",
+            ),
+            (
+                IpcErrors::Daemon(DaemonError::Locked),
+                ON_REFUSED_NOTICE,
+                "the daemon refused it",
+            ),
+            (
+                IpcErrors::Timeout,
+                ON_UNKNOWN_NOTICE,
+                "whether Enhanced security came on",
+            ),
+        ];
+        for (error, lines, words) in cases {
+            for two_step in [true, false] {
+                let mut app = confirm_enhanced_with_auto_login();
+                let logged = app.logs.len();
+                let event = if two_step {
+                    LinkEvent::EnhancedOnSet {
+                        auto_login_off: Err(IpcErrors::Daemon(DaemonError::StorageFailed)),
+                        enhanced: Err(error),
+                    }
+                } else {
+                    LinkEvent::EnhancedSet {
+                        on: true,
+                        result: Err(error),
+                    }
+                };
+                handle_link_event(&mut app, event);
+                assert_eq!(
+                    app.enhanced_notice,
+                    Some(EnhancedNotice { on: true, lines }),
+                    "{error:?} {two_step}"
+                );
+                assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+                let shown = screen(&mut app);
+                assert!(shown.contains(words), "{error:?}: {words} not shown");
+                // the log has it too
+                assert!(app.logs.len() > logged);
+                assert!(
+                    !app.outbox
+                        .iter()
+                        .any(|c| matches!(c, Command::SetAutoLogin(true)))
+                );
+                // still off: the reason stays
+                handle_link_event(&mut app, status_event(unlocked_saved()));
+                assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+                // it came on after all: nothing to report
+                handle_link_event(
+                    &mut app,
+                    status_event(Status {
+                        enhanced: true,
+                        ..unlocked_saved()
+                    }),
+                );
+                assert_eq!(app.active_popup, ActivePopup::None);
+                assert_eq!(app.enhanced_notice, None);
+            }
+        }
+    }
+
+    /// The log line for a refused "Enhanced off".
+    fn confirm_off_log(error: DaemonError) -> String {
+        let mut app = App::new();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedSet {
+                on: false,
+                result: Err(IpcErrors::Daemon(error)),
+            },
+        );
+        app.logs.join("\n")
+    }
+
+    /// The screen of `app` at `width` x `height`, one string per row.
+    fn rows_of(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Whether every word of `text` is on `rows`, in order (a word may
+    /// touch a border).
+    fn words_in_order(rows: &[String], text: &str) -> bool {
+        let all = rows.join(" ");
+        let words: Vec<&str> = all.split_whitespace().collect();
+        let mut at = 0;
+        for word in text.split_whitespace() {
+            let Some(found) = words.get(at..).and_then(|rest| {
+                rest.iter()
+                    .position(|w| w.ends_with(word) || w.starts_with(word))
+            }) else {
+                return false;
+            };
+            at = at.saturating_add(found).saturating_add(1);
+        }
+        true
+    }
+
+    /// Test that the Enhanced popup always shows the question, each "on"
+    /// notice, the automatic-login warning and the keys, whole and in order, at
+    /// 60x12, 80x24 and 120x40; the explanation is whole where it fits and
+    /// scrolls (Up / Down) where it doesn't, down to its last words
+    #[test]
+    fn test_enhanced_popup_keeps_warning_and_keys() {
+        let explanation = "Protects this device's vault: it opens only with both passwords, at every start. The auth key is no longer saved in it. An older Standard copy of the vault (a backup) still opens with the data password alone and gives the group's auth key (a new device still needs approval to pair). If such copies exist, change the auth password after.";
+        for notice in [
+            None,
+            Some(HALF_DONE_NOTICE),
+            Some(UNKNOWN_DONE_NOTICE),
+            Some(ON_AUTO_LOGIN_NOTICE),
+            Some(ON_STORAGE_NOTICE),
+            Some(ON_REFUSED_NOTICE),
+            Some(ON_UNKNOWN_NOTICE),
+            Some(ON_AUTO_UNKNOWN_NOTICE),
+        ] {
+            for (width, height) in [(60u16, 12u16), (80, 24), (120, 40)] {
+                let mut app = App::new();
+                handle_link_event(
+                    &mut app,
+                    status_event(Status {
+                        auto_login: true,
+                        ..unlocked_saved()
+                    }),
+                );
+                app.active_popup = ActivePopup::ConfirmEnhanced(true);
+                app.enhanced_notice = notice.map(|lines| EnhancedNotice { on: true, lines });
+                let mut must = String::from("Turn Enhanced security on? (recommended)");
+                for line in notice.unwrap_or_default() {
+                    must.push(' ');
+                    must.push_str(line);
+                }
+                must.push_str(" Automatic login is turned off with it. y: yes Esc/n: cancel");
+
+                let rows = rows_of(&mut app, width, height);
+                assert!(
+                    words_in_order(&rows, &must),
+                    "{width}x{height} {notice:?}: cut\n{}",
+                    rows.join("\n")
+                );
+                assert!(!app.enhanced_cramped);
+                if height >= 24 {
+                    assert!(words_in_order(&rows, explanation), "{width}x{height}");
+                    continue;
+                }
+                assert!(words_in_order(&rows, "Protects this device's vault"));
+                assert!(rows.iter().any(|r| r.contains("Up/Down: more")));
+                // scrolled to the end: the backup caveat, the warning and
+                // the keys all on screen
+                for _ in 0..20 {
+                    handle_confirm_enhanced_input(&mut app, KeyCode::Down, true);
+                    rows_of(&mut app, width, height);
+                }
+                let rows = rows_of(&mut app, width, height);
+                assert!(
+                    words_in_order(
+                        &rows,
+                        "If such copies exist, change the auth password after."
+                    ),
+                    "{width}x{height}: end not reachable\n{}",
+                    rows.join("\n")
+                );
+                assert!(words_in_order(&rows, &must));
+                // back up again, one press at a time from the end
+                handle_confirm_enhanced_input(&mut app, KeyCode::Up, true);
+                let rows = rows_of(&mut app, width, height);
+                assert!(!words_in_order(&rows, "password after."));
+            }
+        }
+    }
+
+    /// Test that a terminal too small to show the automatic-login warning
+    /// and the keys refuses y (the popup stays open and says so in red),
+    /// and y works once it is big enough
+    #[test]
+    fn test_enhanced_y_refused_when_too_small() {
+        let mut app = App::new();
+        handle_link_event(
+            &mut app,
+            status_event(Status {
+                auto_login: true,
+                ..unlocked_saved()
+            }),
+        );
+        app.outbox.clear();
+        app.active_popup = ActivePopup::ConfirmEnhanced(true);
+
+        let rows = rows_of(&mut app, 60, 5);
+        assert!(app.enhanced_cramped);
+        assert!(words_in_order(&rows, "Too small to show it all"));
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
+        assert!(app.outbox.is_empty());
+        assert_eq!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
+
+        rows_of(&mut app, 60, 12);
+        assert!(!app.enhanced_cramped);
+        handle_confirm_enhanced_input(&mut app, KeyCode::Char('y'), true);
+        assert!(matches!(app.outbox.as_slice(), [Command::EnhancedOn]));
     }
 }

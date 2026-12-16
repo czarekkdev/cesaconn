@@ -78,10 +78,13 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             show_pairing(app, pairing);
             close_stale_key_editor(app, &status);
             ask_unlock(app, &status);
-            if status.enhanced && app.enhanced_notice.is_some() {
-                // it came on after all (a late answer): nothing to report
+            settle_enhanced_on(app, &status);
+            if let Some(notice) = app.enhanced_notice
+                && notice.on == status.enhanced
+            {
+                // it changed after all (a late answer): nothing to report
                 app.enhanced_notice = None;
-                if app.active_popup == ActivePopup::ConfirmEnhanced(true) {
+                if app.active_popup == ActivePopup::ConfirmEnhanced(notice.on) {
                     app.active_popup = ActivePopup::None;
                 }
             }
@@ -167,56 +170,33 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             app.request_refresh();
         }
         LinkEvent::AutoLoginSet { on, result } => {
-            if !on && app.enhanced_steps == EnhancedOnSteps::AwaitAutoLoginOff {
-                app.enhanced_steps = EnhancedOnSteps::AwaitEnhanced {
-                    auto_login_off: result.is_ok(),
-                };
-            }
-            match (on, result) {
-                (true, Ok(())) => {
-                    app.push_log("[ WARN] Automatic login on: the data key is in the OS keychain")
-                }
-                (false, Ok(())) => {
-                    app.push_log("[ INFO] Automatic login off: data key removed from the keychain")
-                }
-                (_, Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict))) => app.push_log(
-                    "[ WARN] Automatic login can't be on with Enhanced security: turn Enhanced security off first",
-                ),
-                (_, Err(e)) => {
-                    app.push_log(format!("[ERROR] Changing automatic login failed: {e}"))
-                }
-            }
+            log_auto_login(app, on, &result);
             app.request_refresh();
         }
         LinkEvent::EnhancedSet { on, result } => {
-            let steps = std::mem::replace(&mut app.enhanced_steps, EnhancedOnSteps::Idle);
-            if on
-                && steps
-                    == (EnhancedOnSteps::AwaitEnhanced {
-                        auto_login_off: true,
-                    })
-                && let Err(e) = &result
-            {
-                report_half_enhanced(app, e);
+            log_enhanced(app, on, &result);
+            match (on, &result) {
+                (_, Ok(())) => {}
+                (true, Err(e)) => report_enhanced_on_refused(app, false, e),
+                (false, Err(e)) => report_enhanced_off_refused(app, e),
             }
-            match (on, result) {
-                (true, Ok(())) => app.push_log(
-                    "[ INFO] Enhanced security on: both passwords at every start, the auth key is no longer stored",
-                ),
-                (false, Ok(())) => app.push_log(
-                    "[ WARN] Enhanced security off: the data password alone unlocks again",
-                ),
-                (_, Err(IpcErrors::Daemon(DaemonError::NotSaved))) => app.push_log(
-                    "[ WARN] Enhanced security needs saved keys: set both passwords first",
-                ),
-                (_, Err(IpcErrors::Daemon(DaemonError::Locked))) => {
-                    app.push_log("[ WARN] Saved keys are locked: unlock first")
-                }
-                (_, Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict))) => app.push_log(
-                    "[ WARN] Turn automatic login off first: it can't be on with Enhanced security",
-                ),
-                (_, Err(e)) => {
-                    app.push_log(format!("[ERROR] Changing Enhanced security failed: {e}"))
+            app.request_refresh();
+        }
+        LinkEvent::EnhancedOnSet {
+            auto_login_off,
+            enhanced,
+        } => {
+            log_auto_login(app, false, &auto_login_off);
+            log_enhanced(app, true, &enhanced);
+            match (&auto_login_off, &enhanced) {
+                (_, Ok(())) => {}
+                (Ok(()), Err(e)) => report_half_enhanced(app, e),
+                (Err(off), Err(e)) => {
+                    let off_lost = answer_lost(off);
+                    // a lost answer: the key may be gone or not, the next
+                    // status tells (never put back from here)
+                    app.enhanced_unsettled = off_lost;
+                    report_enhanced_on_refused(app, off_lost, e);
                 }
             }
             app.request_refresh();
@@ -333,6 +313,66 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
     }
 }
 
+/// Logs the answer to an automatic-login change.
+fn log_auto_login(app: &mut App, on: bool, result: &Result<(), IpcErrors>) {
+    match (on, result) {
+        (true, Ok(())) => {
+            app.push_log("[ WARN] Automatic login on: the data key is in the OS keychain")
+        }
+        (false, Ok(())) => {
+            app.push_log("[ INFO] Automatic login off: data key removed from the keychain")
+        }
+        (_, Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict))) => app.push_log(
+            "[ WARN] Automatic login can't be on with Enhanced security: turn Enhanced security off first",
+        ),
+        (false, Err(e)) if answer_lost(e) => app.push_log(format!(
+            "[ WARN] Turning automatic login off: no answer ({e}), whether the key was removed isn't known yet"
+        )),
+        (_, Err(e)) => app.push_log(format!("[ERROR] Changing automatic login failed: {e}")),
+    }
+}
+
+/// Logs the answer to an Enhanced security change.
+fn log_enhanced(app: &mut App, on: bool, result: &Result<(), IpcErrors>) {
+    match (on, result) {
+        (true, Ok(())) => app.push_log(
+            "[ INFO] Enhanced security on: both passwords at every start, the auth key is no longer stored",
+        ),
+        (false, Ok(())) => {
+            app.push_log("[ WARN] Enhanced security off: the data password alone unlocks again")
+        }
+        (_, Err(IpcErrors::Daemon(DaemonError::NotSaved))) => {
+            app.push_log("[ WARN] Enhanced security needs saved keys: set both passwords first")
+        }
+        (_, Err(IpcErrors::Daemon(DaemonError::Locked))) => {
+            app.push_log("[ WARN] Saved keys are locked: unlock first")
+        }
+        (_, Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict))) => app.push_log(
+            "[ WARN] Turn automatic login off first: it can't be on with Enhanced security",
+        ),
+        (false, Err(IpcErrors::Daemon(DaemonError::StorageFailed))) => app.push_log(
+            "[ERROR] Enhanced security stays on: the old automatic-login key couldn't be removed from the keychain, or the vault couldn't be saved (see the daemon log)",
+        ),
+        (_, Err(e)) => app.push_log(format!("[ERROR] Changing Enhanced security failed: {e}")),
+    }
+}
+
+/// The request may have reached the daemon but its answer didn't come
+/// back, so it may have been carried out. The other errors are a daemon
+/// answer, or a request that was never sent.
+pub(super) fn answer_lost(e: &IpcErrors) -> bool {
+    !matches!(
+        e,
+        IpcErrors::Daemon(_)
+            | IpcErrors::FailedToConnect
+            | IpcErrors::UntrustedDaemon
+            | IpcErrors::Unsupported
+            | IpcErrors::NoRuntimeDir
+            | IpcErrors::InsecureDirectory
+            | IpcErrors::FailedToPrepareSocket
+    )
+}
+
 /// Automatic login went off, then the daemon refused Enhanced security.
 pub(super) const HALF_DONE_NOTICE: &[&str] = &[
     "  Automatic login is off now, but Enhanced",
@@ -345,31 +385,137 @@ pub(super) const UNKNOWN_DONE_NOTICE: &[&str] = &[
     "  security came on isn't known yet: see Settings.",
 ];
 
+/// The daemon couldn't turn Enhanced security off: the keychain kept the
+/// old automatic-login key, or the vault couldn't be saved.
+pub(super) const OFF_STORAGE_NOTICE: &[&str] = &[
+    "  Not turned off: the old automatic-login key",
+    "  couldn't be removed from the keychain, or the",
+    "  vault couldn't be saved. Enhanced security",
+    "  stays on (see the log).",
+];
+
+/// The daemon refused to turn Enhanced security off (another reason).
+pub(super) const OFF_REFUSED_NOTICE: &[&str] = &[
+    "  The daemon refused it: Enhanced security stays",
+    "  on (see the log).",
+];
+
+/// The daemon refused Enhanced security because automatic login stayed
+/// on (its removal from the keychain failed).
+pub(super) const ON_AUTO_LOGIN_NOTICE: &[&str] = &[
+    "  Not turned on: automatic login couldn't be",
+    "  turned off (see the log). y: try again.",
+];
+
+/// The daemon couldn't save the vault without the auth key.
+pub(super) const ON_STORAGE_NOTICE: &[&str] = &[
+    "  Not turned on: the vault couldn't be saved",
+    "  (see the log).",
+];
+
+/// The daemon refused to turn Enhanced security on (another reason).
+pub(super) const ON_REFUSED_NOTICE: &[&str] =
+    &["  Not turned on: the daemon refused it (see the log)."];
+
+/// Turning Enhanced security on lost its answer.
+pub(super) const ON_UNKNOWN_NOTICE: &[&str] = &[
+    "  No answer: whether Enhanced security came on",
+    "  isn't known yet. See Settings.",
+];
+
+/// Enhanced security was refused, but the automatic-login-off step
+/// before it lost its answer.
+pub(super) const ON_AUTO_UNKNOWN_NOTICE: &[&str] = &[
+    "  Not turned on. Whether automatic login went",
+    "  off isn't known yet: see Settings.",
+];
+
+/// Turning Enhanced security off lost its answer.
+pub(super) const OFF_UNKNOWN_NOTICE: &[&str] = &[
+    "  No answer: whether Enhanced security went off",
+    "  isn't known yet. See Settings.",
+];
+
 /// Automatic login went off for Enhanced security, which then failed:
 /// said in the log and in the Enhanced popup (opened again for it).
 pub(super) fn report_half_enhanced(app: &mut App, e: &IpcErrors) {
-    // a daemon answer (or no connection at all) means it stayed off; a
-    // lost answer may still turn it on, so the key is never put back
-    let stayed_off = matches!(e, IpcErrors::Daemon(_) | IpcErrors::FailedToConnect);
-    if stayed_off {
-        app.push_log(
-            "[ERROR] Automatic login is off now, but Enhanced security stayed off: turn it on again (Settings > Enhanced security)",
-        );
-        app.enhanced_notice = Some(HALF_DONE_NOTICE);
-    } else {
+    // a lost answer may still turn it on, so the key is never put back
+    let lines = if answer_lost(e) {
         app.push_log(
             "[ WARN] Automatic login is off now; whether Enhanced security came on isn't known yet: see Settings",
         );
-        app.enhanced_notice = Some(UNKNOWN_DONE_NOTICE);
-    }
+        UNKNOWN_DONE_NOTICE
+    } else {
+        log_half_done(app);
+        HALF_DONE_NOTICE
+    };
+    app.enhanced_notice = Some(EnhancedNotice { on: true, lines });
     show_enhanced_notice(app);
+}
+
+fn log_half_done(app: &mut App) {
+    app.push_log(
+        "[ERROR] Automatic login is off now, but Enhanced security stayed off: turn it on again (Settings > Enhanced security)",
+    );
+}
+
+/// Turning Enhanced security off failed: said in its popup (opened again
+/// for it), where the user looked, with the reason.
+pub(super) fn report_enhanced_off_refused(app: &mut App, e: &IpcErrors) {
+    let lines = match e {
+        IpcErrors::Daemon(DaemonError::StorageFailed) => OFF_STORAGE_NOTICE,
+        e if answer_lost(e) => OFF_UNKNOWN_NOTICE,
+        _ => OFF_REFUSED_NOTICE,
+    };
+    app.enhanced_notice = Some(EnhancedNotice { on: false, lines });
+    show_enhanced_notice(app);
+}
+
+/// Turning Enhanced security on failed while automatic login isn't known
+/// to be off (it stayed on, or `auto_login_unknown`: its answer was lost):
+/// said in its popup (opened again for it), where the user looked, with
+/// the reason; the log has the details.
+pub(super) fn report_enhanced_on_refused(app: &mut App, auto_login_unknown: bool, e: &IpcErrors) {
+    let lines = match e {
+        e if answer_lost(e) => ON_UNKNOWN_NOTICE,
+        // the next status settles it (half-done once automatic login is off)
+        _ if auto_login_unknown => ON_AUTO_UNKNOWN_NOTICE,
+        IpcErrors::Daemon(DaemonError::AutoLoginConflict) => ON_AUTO_LOGIN_NOTICE,
+        IpcErrors::Daemon(DaemonError::StorageFailed) => ON_STORAGE_NOTICE,
+        _ => ON_REFUSED_NOTICE,
+    };
+    app.enhanced_notice = Some(EnhancedNotice { on: true, lines });
+    show_enhanced_notice(app);
+}
+
+/// "Enhanced on" that lost its automatic-login-off answer: Enhanced on
+/// settles it; automatic login off with Enhanced still off is the
+/// half-done case (said like a refused Enhanced); still on, it waits (a
+/// removal may still be running). The key is never put back.
+fn settle_enhanced_on(app: &mut App, status: &Status) {
+    if !app.enhanced_unsettled {
+        return;
+    }
+    if status.enhanced {
+        app.enhanced_unsettled = false;
+    } else if !status.auto_login {
+        app.enhanced_unsettled = false;
+        log_half_done(app);
+        app.enhanced_notice = Some(EnhancedNotice {
+            on: true,
+            lines: HALF_DONE_NOTICE,
+        });
+    }
 }
 
 /// Opens the Enhanced popup for a pending notice, never over another
 /// popup (it waits for the next refresh).
 pub(super) fn show_enhanced_notice(app: &mut App) {
-    if app.enhanced_notice.is_some() && app.active_popup == ActivePopup::None {
-        app.active_popup = ActivePopup::ConfirmEnhanced(true);
+    if let Some(notice) = app.enhanced_notice
+        && app.active_popup == ActivePopup::None
+    {
+        app.enhanced_scroll = 0;
+        app.active_popup = ActivePopup::ConfirmEnhanced(notice.on);
     }
 }
 
