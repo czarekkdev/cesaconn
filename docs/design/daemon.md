@@ -579,7 +579,9 @@ sync failed is still answered as done (the new file is the vault, the
 daemon's state follows it), with an error in the daemon log, and a power
 cut before a later successful sync could bring back the file from before
 the change. So after such a rotation, check that the daemon log shows no
-"syncing its directory failed" error (any later save syncs again).
+"syncing its directory failed" error (any later save syncs again). The
+check only holds with the daemon's error log on and kept (with
+`RUST_LOG=off`, or the output thrown away, it proves nothing).
 Telling an applied change from a durable one in the answer itself is
 open (it needs a status flag or a new answer, **[open]**, his decision).
 
@@ -846,9 +848,10 @@ Service `dev.czarekk.cesaconn`, one generic-password item:
   data-password change since the backup whose new key replaced the item
   it doesn't (the start then tries to remove it; if the keychain refuses,
   it stays and automatic login is shown as on, 6.2). If that change
-  couldn't replace the item and couldn't delete it either, the old key
-  stays and still opens the old backup (logged as an error at the
-  change). The daemon tracks whether the item is known to be
+  couldn't replace the item and couldn't delete it either, the previous
+  key stays (logged as an error at the change); it opens a backup only
+  if it is that backup's key (a backup from before an earlier, completed
+  change doesn't open with it). The daemon tracks whether the item is known to be
   the open vault's (turned on here, or it logged in at the start); only
   then is it rewritten on a data-password change. An item merely found in
   the keychain (another vault's, an older form) is shown as on so it can
