@@ -347,6 +347,10 @@ impl Daemon {
         if !self.is_fresh().await {
             return Err(DaemonError::AlreadyInGroup);
         }
+        // a reset that ran during the pairing and couldn't sync its
+        // deletion: made durable before anything is saved (a reset holds
+        // this slot, so this sees the final state)
+        self.finish_reset().await?;
 
         {
             let mut keys = self.keys.write().await;

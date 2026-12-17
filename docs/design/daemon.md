@@ -835,8 +835,9 @@ Service `dev.czarekk.cesaconn`, one generic-password item:
   to another vault of the group put in its place (a different identity
   and peers). A restored backup of the same vault keeps its salt and logs
   in as it did, as long as the saved key still opens it (after a
-  data-password change since the backup it doesn't: the start then
-  removes it, 6.2). The daemon tracks whether the item is known to be
+  data-password change since the backup it doesn't: the start then tries
+  to remove it; if the keychain refuses, it stays and automatic login is
+  shown as on, 6.2). The daemon tracks whether the item is known to be
   the open vault's (turned on here, or it logged in at the start); only
   then is it rewritten on a data-password change. An item merely found in
   the keychain (another vault's, an older form) is shown as on so it can
@@ -1906,7 +1907,9 @@ Order, under the change slot:
    set up or joined (`SetAuthPassword`, `SetDataPassword`, a join try
    the sync first and answer `StorageFailed` while it fails), so no new
    vault exists while the old one might come back, and a reset run again
-   can't delete a vault set up meanwhile. The pending deletion is kept by
+   can't delete a vault set up meanwhile. A join checks it again when it
+   commits (under the change slot, so a reset during the pairing is
+   seen). The pending deletion is kept by
    the reset's number, so a sync that started before a newer reset never
    clears that one. A restart keeps the gate too: a start that finds no
    vault syncs the data directory first, and while that fails nothing is
@@ -1993,7 +1996,9 @@ Tests (`cargo test --workspace --all-features`):
   there never renewed on a data-password change, one that logged in at
   the start renewed and still logging in after it), a pending reset
   deletion cleared only by its own sync (never a newer reset's), a start
-  with no vault syncing the directory before any setup, a save whose directory
+  with no vault syncing the directory before any setup, a join's commit
+  finishing a reset that couldn't sync first (nothing saved while it
+  fails), storage prepared off the async workers, a save whose directory
   sync fails after the rename reported as saved (through the real
   writer),
   automatic login turned off while locked), an unlock opening the one

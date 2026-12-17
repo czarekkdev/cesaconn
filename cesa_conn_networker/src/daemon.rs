@@ -1028,6 +1028,21 @@ fn platform_storage() -> Option<Storage> {
     }
 }
 
+/// Runs `prepare` (finding, creating and fsyncing the data directory) on a
+/// blocking thread, never on an async worker; a preparation that dies
+/// leaves the keys in RAM only.
+async fn prepare_storage(
+    prepare: impl FnOnce() -> Option<Storage> + Send + 'static,
+) -> Option<Storage> {
+    match tokio::task::spawn_blocking(prepare).await {
+        Ok(storage) => storage,
+        Err(_) => {
+            error!("preparing the data directory failed: keys stay in RAM only");
+            None
+        }
+    }
+}
+
 /// Runs the daemon until Ctrl-C.
 pub async fn run() {
     let policy = match ClientPolicy::from_build() {
@@ -1060,14 +1075,7 @@ pub async fn run() {
     if clipboard.is_none() {
         warn!("no clipboard support on this platform yet: clipboard sync stays off");
     }
-    // the data directory is prepared (and fsynced) off the async workers
-    let storage = match tokio::task::spawn_blocking(platform_storage).await {
-        Ok(storage) => storage,
-        Err(_) => {
-            error!("preparing the data directory failed: keys stay in RAM only");
-            None
-        }
-    };
+    let storage = prepare_storage(platform_storage).await;
     let daemon = Arc::new(Daemon::new(storage).with_clipboard(clipboard));
     daemon.start().await;
 
@@ -4368,6 +4376,21 @@ mod tests {
         assert_eq!(daemon.reset_unsynced.load(Ordering::SeqCst), 0);
     }
 
+    /// Test that storage is prepared off the async workers: the preparer
+    /// blocks on the runtime, which only a blocking thread may do (on the
+    /// test's async worker it would panic and give RAM only)
+    #[tokio::test]
+    async fn test_storage_prepared_off_async_workers() {
+        let storage = TestStorage::new("prepare-blocking");
+        let (store, path) = (storage.store.clone(), storage.path());
+        let prepared = prepare_storage(move || {
+            tokio::runtime::Handle::current().block_on(async {});
+            Some(Storage { store, path })
+        })
+        .await;
+        assert!(prepared.is_some());
+    }
+
     /// Test that a sync that started while one reset was pending never
     /// clears a newer reset's pending deletion (only its own)
     #[tokio::test]
@@ -4485,6 +4508,40 @@ mod tests {
         assert_eq!(result, Err(DaemonError::AlreadyInGroup));
         assert_eq!(key_bytes(&daemon).await, before);
         assert!(daemon.peers().await.is_empty());
+    }
+
+    /// Test that a join's commit waits for a reset deletion that isn't on
+    /// disk yet (a reset during the pairing): nothing is saved while the
+    /// sync fails, and the commit goes through once it works
+    #[tokio::test]
+    async fn test_commit_join_finishes_reset_first() {
+        let storage = TestStorage::new("join-commit-reset");
+        let daemon = storage.daemon_on_localhost().await;
+        let joined = || Joined {
+            a_key: AuthKey::from_bytes(&[1; 32]),
+            a_salt: Zeroizing::new([2; 32]),
+            d_key: DataKey::from_bytes(&[3; 32]),
+            d_salt: Zeroizing::new([4; 32]),
+            peer: TrustedPeer::for_test(9, "member"),
+            addr: SocketAddr::from(([127, 0, 0, 1], TCP_PORT)),
+        };
+
+        daemon.reset_unsynced.store(3, Ordering::SeqCst);
+        daemon.fail_dir_sync.store(true, Ordering::SeqCst);
+        let result = daemon
+            .commit_join(joined(), DeviceKeypairs::new_seed().unwrap(), 0)
+            .await;
+        assert_eq!(result, Err(DaemonError::StorageFailed));
+        assert!(daemon.is_fresh().await);
+        assert!(!storage.path().exists());
+
+        daemon.fail_dir_sync.store(false, Ordering::SeqCst);
+        daemon
+            .commit_join(joined(), DeviceKeypairs::new_seed().unwrap(), 0)
+            .await
+            .unwrap();
+        assert!(daemon.status().await.saved);
+        assert_eq!(daemon.reset_unsynced.load(Ordering::SeqCst), 0);
     }
 
     /// Test that a join's pairing prompts go away when the join is
