@@ -850,8 +850,7 @@ Service `dev.czarekk.cesaconn`, one generic-password item:
   it stays and automatic login is shown as on, 6.2). If that change
   couldn't replace the item and couldn't delete it either, the previous
   key stays (logged as an error at the change); it opens a backup only
-  if it is that backup's key (a backup from before an earlier, completed
-  change doesn't open with it). The daemon tracks whether the item is known to be
+  if it is that backup's key. The daemon tracks whether the item is known to be
   the open vault's (turned on here, or it logged in at the start); only
   then is it rewritten on a data-password change. An item merely found in
   the keychain (another vault's, an older form) is shown as on so it can
