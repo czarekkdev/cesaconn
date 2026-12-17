@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 use blake2::Blake2s256;
 use hkdf::SimpleHkdf;
-use tracing::warn;
+use tracing::{error, warn};
 use zeroize::Zeroizing;
 
 use cesa_conn_crypto::{
@@ -770,7 +770,10 @@ fn write_file_atomic_with(
 /// the daemon's state must follow it.
 fn after_replace(dir_sync: std::io::Result<()>) -> Result<(), VaultErrors> {
     if dir_sync.is_err() {
-        warn!("vault changed, but syncing its directory failed: a power cut might undo the change");
+        // loud: a password rotation isn't durable until a later sync works
+        error!(
+            "vault changed, but syncing its directory failed: a power cut might undo the change until a later save syncs"
+        );
     }
     Ok(())
 }
