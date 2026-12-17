@@ -797,9 +797,12 @@ impl Daemon {
     /// Order: networking, invite and join end first (nothing new pairs);
     /// the vault file goes next, the decisive step (no vault, no group:
     /// an automatic-login key means nothing without it, the daemon starts
-    /// fresh); then memory; the keychain item last. A failed vault delete
-    /// changes nothing else; a failed keychain delete still leaves a fresh
-    /// device and is reported, a second reset removes the leftover.
+    /// fresh); then memory; the keychain items last. A failed vault delete
+    /// changes nothing else. Everything after it is done even when a step
+    /// fails (each keychain item is tried on its own), and the reset then
+    /// answers `StorageFailed`, so the UI says to run it again: a vault
+    /// deletion whose directory sync failed (a power cut might bring it
+    /// back; the retry syncs again) or a keychain item that stayed.
     pub(super) async fn reset_device(self: &Arc<Self>) -> Result<(), DaemonError> {
         // a join that started before never commits after this
         self.resets.fetch_add(1, Ordering::SeqCst);
@@ -807,11 +810,28 @@ impl Daemon {
         // the bridge finishes on its own (its save sees no vault)
         drop(self.stop_network().await);
 
+        let mut complete = true;
         if let Some(storage) = &self.storage {
             let path = storage.path.clone();
-            blocking(move || vault::delete_file(&path))
-                .await?
-                .map_err(storage_error)?;
+            #[cfg(test)]
+            let fail_sync = self.fail_dir_sync.load(Ordering::SeqCst);
+            let removal = blocking(move || {
+                #[cfg(test)]
+                if fail_sync {
+                    return vault::delete_file_with(&path, |_| {
+                        Err(std::io::Error::other("directory sync failed (test)"))
+                    });
+                }
+                vault::delete_file(&path)
+            })
+            .await?
+            .map_err(storage_error)?;
+            // gone, so the state below follows; only the answer says it
+            // isn't durable yet
+            if removal == vault::Removal::Unsynced {
+                error!("the vault was deleted, but not made durable: reset again");
+                complete = false;
+            }
         }
 
         // the keys are wiped (zeroized) with the old slots
@@ -825,7 +845,8 @@ impl Daemon {
 
         if let Some(storage) = &self.storage {
             // the salts an older version kept go too: with them an old vault
-            // backup would still open here in an older build
+            // backup would still open here in an older build. each is tried
+            // on its own, one failing never keeps the other
             for item in [Item::DataKey, Item::LegacySalts] {
                 let store = storage.store.clone();
                 match blocking(move || store.delete(item)).await {
@@ -836,13 +857,17 @@ impl Daemon {
                             account = item.account(),
                             "removing a keychain item failed: reset again to remove it"
                         );
-                        return Err(DaemonError::StorageFailed);
+                        complete = false;
                     }
                 }
             }
         }
 
-        Ok(())
+        if complete {
+            Ok(())
+        } else {
+            Err(DaemonError::StorageFailed)
+        }
     }
 
     /// Re-seals the open vault as it is, with `config` if given. The caller

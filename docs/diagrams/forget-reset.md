@@ -25,12 +25,12 @@ vault of an older version are the reason to use it).
 ```mermaid
 flowchart TB
     r["ResetDevice (CN-RESET bytes)"] --> s1["1. reset counter + 1, cancel a join,<br/>stop networking (window, salt port, prompts)"]
-    s1 --> s2{"2. delete vault.bin<br/>(the decisive step; durable once the<br/>directory sync succeeds, a failed sync<br/>is only logged, a power cut may undo it)"}
+    s1 --> s2{"2. delete vault.bin<br/>(the decisive step; durable once the<br/>directory sync succeeds; a failed sync<br/>goes on but answers StorageFailed at the end,<br/>a power cut may undo it until a retry syncs)"}
     s2 -- failed --> keep["StorageFailed: keys, vault and peers unchanged;<br/>the join and the window stay cancelled;<br/>networking starts again if the saved state says so"]
     s2 -- deleted --> s3["3. drop the key slots (zeroized),<br/>replace the trusted-peer list with a new one,<br/>clear prompts"]
     s3 --> s4{"4. delete the keychain items<br/>data-key (auto-login) and salts<br/>(an older version's;<br/>nothing without a keychain)"}
     s4 -- ok --> fresh["Fresh: n joins a group again"]
-    s4 -- failed --> fresh2["Fresh anyway (no vault = keychain ignored),<br/>StorageFailed: a second reset removes it"]
+    s4 -- failed --> fresh2["Fresh anyway (no vault = keychain ignored),<br/>StorageFailed: each item tried on its own,<br/>a second reset removes what is left"]
 ```
 
 ```mermaid

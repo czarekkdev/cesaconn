@@ -335,9 +335,11 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
    is looked at: no key, no Argon2, no guess counted; a failed read
    changes nothing), so a restored vault is seen without a restart and the
    UI offers to unlock it. Header reads are counted: a recheck that read
-   the file before an unlock's newer read was applied is dropped, so an
-   older read never overwrites a newer one. Then, in Standard mode only, if the keychain has a `data-key` item,
-   try automatic login:
+   the file before an unlock's read was applied is dropped. An unlock
+   always applies its own read (the copy it opens), so it can replace a
+   recheck that read a newer file just before; the next recheck or unlock
+   reads the file again. Then, in Standard mode only, if the keychain has
+   a `data-key` item, try automatic login:
    - wrong size: stay locked, warn;
    - it no longer opens the vault: delete it from the keychain, stay locked;
    - success: Open.
@@ -349,9 +351,10 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
    Standard unlock doesn't read the keychain (its answer couldn't prove
    the item belongs to this vault, and a keychain that hangs would hold
    the unlock): after a start on an Enhanced or outdated file, a key kept
-   from the user's earlier opt-in stays unknown until the next start,
-   which reads it (his decision: it is the user's own, and restoring a
-   Standard backup restores that state).
+   from the user's earlier opt-in is shown as off (the TUI shows
+   automatic login off) until the next start reads it and shows it on
+   (his decision: it is the user's own, and restoring a Standard backup
+   restores that state).
 5. Serve IPC until Ctrl-C.
 
 ### 6.3 First setup **[built]**
@@ -432,8 +435,11 @@ password or a daemon that comes back locked asks again, with the reason in
 red in the prompt. An outdated vault gets a notice instead (what happened,
 reset and join again) and no password field; a valid backup restored over
 it is noticed at the next refresh (6.2) and the unlock prompt opens, also
-when the notice was closed before; a reset confirmation opened meanwhile
-is cancelled (the typed word wiped), since its reason is gone. The
+when the notice was closed before; a reset confirmation opened while the
+vault was outdated is cancelled (the typed word wiped) once a vault of
+this version is there, locked or already unlocked, also after a failed
+refresh in between, since its reason is gone (one opened for its own
+sake stays). The
 two-step prompt says "Enter: next" on the auth password and "Enter:
 unlock" on the data password; both prompts wrap their lines to the
 terminal and keep the cursor on the stars. A wrong password is reported
@@ -827,8 +833,9 @@ use memory; `supported()` says whether the platform has a backend at all
 **[open]**).
 
 Builds before vault version 3 also wrote an item `salts`. It is never read
-or written any more; a reset deletes it with `data-key` (14.2), so a reset
-device can't open an old vault backup in an older build. By hand:
+or written any more; a reset deletes it with `data-key` (14.2). Once the
+keychain accepted that deletion, a reset device can't open an old vault
+backup in an older build. By hand:
 `security delete-generic-password -s dev.czarekk.cesaconn -a salts`.
 
 ### 8.3 Vault file format, version 3 **[built]**
@@ -1873,18 +1880,20 @@ Order, under the change slot:
    (invite window, salt port, prompts);
 2. the vault file is deleted (directory fsynced, also when the file is
    already gone, so a retried reset syncs it again). The deletion is
-   durable only once a directory sync succeeds: a failed one is logged,
-   the reset still answers success, and a power cut before the next
-   successful sync may bring the old vault back. This is the decisive step:
+   durable only once a directory sync succeeds: if it fails, the reset
+   still goes on (memory, keychain) but answers `StorageFailed`, so the
+   UI says to run it again, and a power cut before the next successful
+   sync may bring the old vault back. This is the decisive step:
    without a vault the daemon starts fresh and ignores the keychain. If it
    fails, nothing else changed (`StorageFailed`, networking follows the
    unchanged state again);
 3. memory: the key slots are dropped (zeroized), the trusted-peer list is
    **replaced by a new one**, prompts cleared;
 4. the keychain items `data-key` and `salts` (an older version's, 8.2)
-   are deleted (a platform without a keychain has nothing to delete). A
-   failure leaves a fresh device and returns `StorageFailed`; a second
-   reset removes them. The TUI drops whatever an Enhanced attempt left
+   are deleted, each tried on its own so one refused never keeps the
+   other (a platform without a keychain has nothing to delete). A failure
+   leaves a fresh device and returns `StorageFailed`; a second reset
+   removes what is left, if the keychain accepts it then. The TUI drops whatever an Enhanced attempt left
    pending (a notice, an unknown outcome): it was about the vault that is
    gone.
 
@@ -1944,7 +1953,10 @@ Tests (`cargo test --workspace --all-features`):
   removal refuses the switch, no automatic login after a restart), no
   keychain read around `UnlockBoth` (counted), a status recheck that read
   the file before an unlock's newer read dropped, a reset deleting the
-  older version's `salts` item too, a save whose directory sync fails
+  older version's `salts` item too (each item tried on its own; a vault
+  deletion that isn't durable or an item left answers `StorageFailed`,
+  the retry completes), a Standard unlock reading no keychain (counted),
+  a save whose directory sync fails
   after the rename reported as saved (through the real writer),
   automatic login turned off while locked), an unlock opening the one
   file it read (paused right after the read by a test-only signal,
@@ -2046,8 +2058,10 @@ Tests (`cargo test --workspace --all-features`):
   current settings (never "stayed off"), a reset dropping a pending
   Enhanced attempt, a wrong password reported for the request sent (also
   after a failed refresh), a restored vault cancelling a reset
-  confirmation and asking for the unlock even after the outdated notice
-  was closed, both unlock prompts whole at 40, 60 and 80 columns with
+  confirmation asked for while outdated (also after a failed refresh,
+  also when the restored vault is unlocked; a reset asked for on its own
+  stays) and asking for the unlock even after the outdated notice was
+  closed, both unlock prompts whole at 40, 60 and 80 columns with
   the cursor on the stars ("Enter: unlock" on the last step);
 - vault directory: a failed sync is an error for a directory created in
   this start and only a warning for one that already existed, an

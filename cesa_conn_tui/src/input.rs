@@ -122,6 +122,10 @@ pub(super) fn handle_settings_enter(app: &mut App) {
     if matches!(app.settings.get(idx).map(|s| s.label), Some(RESET_LABEL)) {
         clear_input(app);
         app.active_popup = ActivePopup::ConfirmReset;
+        // asked for because the vault is outdated: cancelled if a vault of
+        // this version shows up meanwhile (a backup restored)
+        app.reset_for_outdated =
+            matches!(&app.daemon, DaemonState::Up(s) if s.locked && s.vault_outdated);
         return;
     }
 

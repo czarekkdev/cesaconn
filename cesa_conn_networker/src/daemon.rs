@@ -416,6 +416,9 @@ pub struct Daemon {
     /// there to change the file under it).
     #[cfg(test)]
     vault_read: tokio::sync::Notify,
+    /// Makes a reset's directory sync fail (tests).
+    #[cfg(test)]
+    fail_dir_sync: AtomicBool,
     // one state change (set password / unlock / auto-login / sync) at a time, end to end
     change_slot: Arc<Semaphore>,
     storage: Option<Storage>,
@@ -525,6 +528,8 @@ impl Daemon {
             derive_slot: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             vault_read: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            fail_dir_sync: AtomicBool::new(false),
             change_slot: Arc::new(Semaphore::new(1)),
             storage,
             network: RwLock::default(),
@@ -1063,6 +1068,8 @@ mod tests {
         unsupported: AtomicBool,
         /// Only deleting fails (a keychain that reads but refuses changes).
         fail_delete: AtomicBool,
+        /// Only deleting this one item fails.
+        fail_delete_of: Mutex<Option<Item>>,
         /// Only saving fails.
         fail_set: AtomicBool,
         /// Calls of `get`, `set` and `delete` so far (refused ones too).
@@ -1143,7 +1150,9 @@ mod tests {
             if let Some(e) = self.refusal() {
                 return Err(e);
             }
-            if self.fail_delete.load(Ordering::SeqCst) {
+            if self.fail_delete.load(Ordering::SeqCst)
+                || *self.fail_delete_of.blocking_lock() == Some(item)
+            {
                 return Err(KeychainErrors::Failed);
             }
             self.items.blocking_lock().remove(&item);
@@ -4118,6 +4127,62 @@ mod tests {
 
         ask(&daemon, Request::ResetDevice).await.unwrap();
         assert!(!storage.store.has(Item::DataKey).await);
+    }
+
+    /// Test that a reset tries each keychain item on its own (one refused
+    /// never keeps the other) and that a vault deletion whose directory
+    /// sync failed still resets the device but answers StorageFailed, so
+    /// the UI says to run it again; the retry completes
+    #[tokio::test]
+    async fn test_reset_reports_incomplete() {
+        let storage = TestStorage::new("reset-incomplete");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        ask(&daemon, Request::SetAutoLogin(true)).await.unwrap();
+        storage.store.put(Item::LegacySalts, &[7; 64]).await;
+
+        *storage.store.fail_delete_of.lock().await = Some(Item::DataKey);
+        assert_eq!(
+            ask(&daemon, Request::ResetDevice).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert!(daemon.is_fresh().await);
+        assert!(storage.store.has(Item::DataKey).await);
+        assert!(!storage.store.has(Item::LegacySalts).await);
+        *storage.store.fail_delete_of.lock().await = None;
+        ask(&daemon, Request::ResetDevice).await.unwrap();
+        assert!(!storage.store.has(Item::DataKey).await);
+
+        // the vault goes, but its deletion isn't durable: reported
+        setup(&daemon).await;
+        daemon.fail_dir_sync.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ask(&daemon, Request::ResetDevice).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert!(daemon.is_fresh().await);
+        assert!(!storage.path().exists());
+        daemon.fail_dir_sync.store(false, Ordering::SeqCst);
+        ask(&daemon, Request::ResetDevice).await.unwrap();
+    }
+
+    /// Test that a Standard unlock never reads the keychain (a keychain
+    /// that hangs would hold the unlock past the client's deadline)
+    #[tokio::test]
+    async fn test_standard_unlock_reads_no_keychain() {
+        let storage = TestStorage::new("std-unlock-no-read");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        drop(daemon);
+        let daemon = storage.daemon().await;
+        assert!(daemon.status().await.locked);
+
+        let gets = storage.store.reads_and_deletes().0;
+        ask(&daemon, Request::Unlock(update(DATA_PW)))
+            .await
+            .unwrap();
+        assert!(!daemon.status().await.locked);
+        assert_eq!(storage.store.reads_and_deletes().0, gets);
     }
 
     /// Test that nothing from before a reset comes back: a handshake of the

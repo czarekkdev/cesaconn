@@ -775,21 +775,32 @@ fn after_replace(dir_sync: std::io::Result<()>) -> Result<(), VaultErrors> {
     Ok(())
 }
 
+/// How a deletion ended (the file is gone either way).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Removal {
+    /// The directory was fsynced: the deletion survives a power cut.
+    Durable,
+    /// The directory fsync failed: a power cut might bring the file back,
+    /// so the caller says so (a retry syncs again).
+    Unsynced,
+}
+
 /// Deletes the vault file (a device reset); a missing file is not an error.
-/// The directory is fsynced either way (a failed sync only logs, see
-/// [`after_replace`]), so the deletion survives a crash, also when an
-/// earlier reset removed the file but failed before its sync.
-pub fn delete_file(path: &Path) -> Result<(), VaultErrors> {
+/// The directory is fsynced either way, also when an earlier reset removed
+/// the file but failed before its sync; whether that sync worked is the
+/// answer ([`Removal`]).
+pub fn delete_file(path: &Path) -> Result<Removal, VaultErrors> {
     delete_file_with(path, |dir| {
         std::fs::File::open(dir).and_then(|d| d.sync_all())
     })
 }
 
-/// [`delete_file`] with the directory fsync passed in (tests record it).
-fn delete_file_with(
+/// [`delete_file`] with the directory fsync passed in (tests record it or
+/// make it fail).
+pub(crate) fn delete_file_with(
     path: &Path,
     sync: impl Fn(&Path) -> std::io::Result<()>,
-) -> Result<(), VaultErrors> {
+) -> Result<Removal, VaultErrors> {
     let dir = path.parent().ok_or(VaultErrors::Io)?;
     check_private_dir(dir).map_err(|_| VaultErrors::InsecureDirectory)?;
 
@@ -800,7 +811,14 @@ fn delete_file_with(
         Err(_) => return Err(VaultErrors::Io),
     }
 
-    after_replace(sync(dir))
+    // gone either way: only whether a power cut could undo it is reported
+    match sync(dir) {
+        Ok(()) => Ok(Removal::Durable),
+        Err(_) => {
+            warn!("vault deleted, but syncing its directory failed: a power cut might undo it");
+            Ok(Removal::Unsynced)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1348,17 +1366,17 @@ mod tests {
         let path = vault_path(&dir);
 
         // nothing there: not an error
-        assert_eq!(delete_file(&path), Ok(()));
+        assert_eq!(delete_file(&path), Ok(Removal::Durable));
 
         write_file_atomic(&path, b"secret").unwrap();
-        assert_eq!(delete_file(&path), Ok(()));
+        assert_eq!(delete_file(&path), Ok(Removal::Durable));
         assert_eq!(read_file(&path), Ok(None));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     /// Test that a reset fsyncs the directory also when the file is already
     /// gone (a retried reset whose first sync never ran), and that a failed
-    /// sync still counts as deleted
+    /// sync still deletes the file but says it isn't durable
     #[test]
     fn test_file_delete_syncs_when_missing() {
         use std::cell::RefCell;
@@ -1372,17 +1390,20 @@ mod tests {
             Ok(())
         };
         // nothing there: still synced
-        assert_eq!(delete_file_with(&path, recording), Ok(()));
+        assert_eq!(delete_file_with(&path, recording), Ok(Removal::Durable));
         assert_eq!(*calls.borrow(), std::slice::from_ref(&dir));
 
         write_file_atomic(&path, b"secret").unwrap();
-        assert_eq!(delete_file_with(&path, recording), Ok(()));
+        assert_eq!(delete_file_with(&path, recording), Ok(Removal::Durable));
         assert_eq!(*calls.borrow(), [dir.clone(), dir.clone()]);
         assert_eq!(read_file(&path), Ok(None));
 
-        // a failed sync only logs, missing file or not
+        // a failed sync: deleted, not durable, missing file or not
         let failing = |_: &Path| Err(std::io::Error::other("fsync failed"));
-        assert_eq!(delete_file_with(&path, failing), Ok(()));
+        write_file_atomic(&path, b"secret").unwrap();
+        assert_eq!(delete_file_with(&path, failing), Ok(Removal::Unsynced));
+        assert_eq!(read_file(&path), Ok(None));
+        assert_eq!(delete_file_with(&path, failing), Ok(Removal::Unsynced));
 
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }

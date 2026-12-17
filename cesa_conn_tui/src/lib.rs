@@ -226,6 +226,10 @@ pub struct App {
     /// Enhanced popup still warns that it goes off (the status may be older
     /// than the request).
     auto_login_on_sent: bool,
+    /// The open reset confirmation was asked for while the vault was
+    /// outdated: a vault of this version showing up (locked or unlocked,
+    /// also after a failed refresh) cancels it.
+    reset_for_outdated: bool,
     /// How far the Enhanced popup's explanation is scrolled (a small
     /// terminal; the warning and the keys never scroll away).
     enhanced_scroll: u16,
@@ -315,6 +319,7 @@ impl App {
             enhanced_notice: None,
             enhanced_unsettled: false,
             auto_login_on_sent: false,
+            reset_for_outdated: false,
             enhanced_scroll: 0,
             enhanced_cramped: false,
         }
@@ -3684,7 +3689,9 @@ mod tests {
         handle_link_event(&mut app, status_event(outdated));
         assert_eq!(app.active_popup, ActivePopup::VaultOutdated);
         handle_vault_outdated_input(&mut app, KeyCode::Esc);
-        app.active_popup = ActivePopup::ConfirmReset;
+        select(&mut app, RESET_LABEL);
+        handle_settings_enter(&mut app);
+        assert_eq!(app.active_popup, ActivePopup::ConfirmReset);
         for c in "RES".chars() {
             handle_confirm_reset_input(&mut app, KeyCode::Char(c));
         }
@@ -3694,6 +3701,27 @@ mod tests {
         assert!(app.input_buf.is_empty());
         assert!(!app.outbox.iter().any(|c| matches!(c, Command::ResetDevice)));
         assert!(app.logs.iter().any(|l| l.contains("Reset cancelled")));
+
+        // a failed refresh in between, then the restored vault already
+        // unlocked (automatic login): cancelled all the same
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(outdated));
+        handle_vault_outdated_input(&mut app, KeyCode::Esc);
+        select(&mut app, RESET_LABEL);
+        handle_settings_enter(&mut app);
+        assert_eq!(app.active_popup, ActivePopup::ConfirmReset);
+        handle_link_event(&mut app, LinkEvent::Refreshed(Err(IpcErrors::Timeout)));
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        assert_ne!(app.active_popup, ActivePopup::ConfirmReset);
+        assert!(app.input_buf.is_empty());
+
+        // opened from Settings for its own sake: stays
+        let mut app = App::new();
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        select(&mut app, RESET_LABEL);
+        handle_settings_enter(&mut app);
+        handle_link_event(&mut app, status_event(unlocked_saved()));
+        assert_eq!(app.active_popup, ActivePopup::ConfirmReset);
 
         // notice closed, nothing else open: the prompt opens all the same
         let mut app = App::new();

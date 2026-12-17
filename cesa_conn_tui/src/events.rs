@@ -82,8 +82,12 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             let was_outdated =
                 matches!(&app.daemon, DaemonState::Up(s) if s.locked && s.vault_outdated);
             if was_outdated && status.locked && !status.vault_outdated {
-                follow_restored_vault(app);
+                app.unlock_asked = false;
+                app.push_log(
+                    "[ INFO] The saved keys can be opened again (a backup restored?): unlock them",
+                );
             }
+            cancel_outdated_reset(app, &status);
             close_stale_key_editor(app, &status);
             ask_unlock(app, &status);
             settle_enhanced_on(app, &status);
@@ -543,16 +547,20 @@ fn settle_enhanced_on(app: &mut App, status: &Status) {
     }
 }
 
-/// A vault of this version showed up where an outdated one was (a backup
-/// restored): the outdated notice's advice no longer holds. A reset asked
-/// for because of it is cancelled (the typed word wiped), and the unlock
-/// prompt is asked for again.
-fn follow_restored_vault(app: &mut App) {
-    app.unlock_asked = false;
-    app.push_log("[ INFO] The saved keys can be opened again (a backup restored?): unlock them");
-    if app.active_popup == ActivePopup::ConfirmReset {
+/// A reset asked for because the vault was outdated, while a vault of
+/// this version is there now (a backup restored, locked or already
+/// unlocked): its reason is gone, so it is cancelled and the typed word
+/// wiped. One opened from Settings for its own sake stays.
+fn cancel_outdated_reset(app: &mut App, status: &Status) {
+    if app.active_popup != ActivePopup::ConfirmReset {
+        app.reset_for_outdated = false;
+        return;
+    }
+    let current_vault = (status.locked || status.saved) && !status.vault_outdated;
+    if app.reset_for_outdated && current_vault {
         clear_input(app);
         app.active_popup = ActivePopup::None;
+        app.reset_for_outdated = false;
         app.push_log("[ INFO] Reset cancelled: the saved keys are of this version again");
     }
 }
