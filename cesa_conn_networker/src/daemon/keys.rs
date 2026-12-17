@@ -102,7 +102,7 @@ impl Daemon {
 
         // copies taken under the guard: the KEK may need Argon2 (Enhanced),
         // which never runs while the key lock is held
-        let (header, dek, old_wrap, a_key, d_key, contents, auto_login) = {
+        let (header, dek, old_wrap, a_key, d_key, contents, grant) = {
             let keys = self.keys.read().await;
             let (Some(open), Some(a_key), Some(d_key)) = (&keys.vault, &keys.a_key, &keys.d_key)
             else {
@@ -127,7 +127,7 @@ impl Daemon {
                 a_key,
                 d_key,
                 contents,
-                keys.auto_login,
+                keys.auto_login_grant,
             )
         };
 
@@ -159,10 +159,11 @@ impl Daemon {
             }
         }
 
-        // Enhanced keeps no key anywhere: there `auto_login` only flags a
-        // leftover to remove, never a key to write
+        // only a grant known to be this vault's is renewed (an item merely
+        // found in the keychain is no consent); Enhanced keeps no key
+        // anywhere, never a key to write
         if let KeyKind::Data = kind
-            && auto_login
+            && grant
             && header.mode == Mode::Standard
         {
             let store = storage.store.clone();
@@ -178,7 +179,11 @@ impl Daemon {
                 let store = storage.store.clone();
                 let removed = blocking(move || store.delete(Item::DataKey)).await;
                 if matches!(removed, Ok(Ok(()))) {
-                    self.keys.write().await.auto_login = false;
+                    {
+                        let mut keys = self.keys.write().await;
+                        keys.auto_login = false;
+                        keys.auto_login_grant = false;
+                    }
                     warn!("automatic login turned off: the keychain refused the new key");
                 } else {
                     error!(
@@ -557,7 +562,11 @@ impl Daemon {
                     error!(error = %e, "keychain refused the automatic-login change: automatic login stays on");
                     DaemonError::StorageFailed
                 })?;
-            self.keys.write().await.auto_login = false;
+            {
+                let mut keys = self.keys.write().await;
+                keys.auto_login = false;
+                keys.auto_login_grant = false;
+            }
             info!("automatic login off: d_key removed from the OS keychain");
             return Ok(());
         }
@@ -587,7 +596,11 @@ impl Daemon {
                 DaemonError::StorageFailed
             })?;
 
-        self.keys.write().await.auto_login = true;
+        {
+            let mut keys = self.keys.write().await;
+            keys.auto_login = true;
+            keys.auto_login_grant = true;
+        }
         warn!("automatic login on: d_key is in the OS keychain, its security rests on the OS");
 
         Ok(())
@@ -652,7 +665,11 @@ impl Daemon {
                 return Err(DaemonError::StorageFailed);
             }
             // gone for sure: not shown as on any more, whatever happens next
-            self.keys.write().await.auto_login = false;
+            {
+                let mut keys = self.keys.write().await;
+                keys.auto_login = false;
+                keys.auto_login_grant = false;
+            }
         }
 
         let kek = self
@@ -834,7 +851,7 @@ impl Daemon {
     /// back; the retry syncs again) or a keychain item that stayed.
     pub(super) async fn reset_device(self: &Arc<Self>) -> Result<(), DaemonError> {
         // a join that started before never commits after this
-        self.resets.fetch_add(1, Ordering::SeqCst);
+        let generation = self.resets.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.cancel_join().await;
         // the bridge finishes on its own (its save sees no vault)
         drop(self.stop_network().await);
@@ -860,7 +877,9 @@ impl Daemon {
             // nothing new is set up until a sync works, so a reset run
             // again can't delete a vault made meanwhile
             let unsynced = removal == vault::Removal::Unsynced;
-            self.reset_unsynced.store(unsynced, Ordering::SeqCst);
+            // a synced deletion covers every earlier one (same directory)
+            self.reset_unsynced
+                .store(if unsynced { generation } else { 0 }, Ordering::SeqCst);
             if unsynced {
                 error!(
                     "the vault was deleted, but not made durable: reset again (setting up waits until it is)"
@@ -911,13 +930,41 @@ impl Daemon {
     /// in a power cut, and a reset run again can't delete a vault set up
     /// meanwhile. `StorageFailed` while the sync still fails.
     pub(super) async fn finish_reset(&self) -> Result<(), DaemonError> {
-        if !self.reset_unsynced.load(Ordering::SeqCst) {
-            return Ok(());
+        // a newer reset may come in while syncing: tried again for it
+        for _ in 0..3 {
+            let pending = self.reset_unsynced.load(Ordering::SeqCst);
+            if pending == 0 {
+                return Ok(());
+            }
+            if !self.sync_vault_dir().await {
+                error!(
+                    "the earlier reset still isn't on disk: nothing new is set up (reset again)"
+                );
+                return Err(DaemonError::StorageFailed);
+            }
+            if self.clear_reset_pending(pending) {
+                info!("the earlier reset is on disk now");
+                return Ok(());
+            }
         }
-        let Some(storage) = &self.storage else {
-            return Ok(());
-        };
+        Err(DaemonError::StorageFailed)
+    }
 
+    /// Clears the pending deletion `pending` after a sync that started
+    /// while it was the one pending; a newer reset's stays. Whether it was
+    /// cleared.
+    pub(super) fn clear_reset_pending(&self, pending: u64) -> bool {
+        self.reset_unsynced
+            .compare_exchange(pending, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// fsyncs the vault's directory now (off the async workers); whether it
+    /// worked. Without storage there is nothing to sync.
+    pub(super) async fn sync_vault_dir(&self) -> bool {
+        let Some(storage) = &self.storage else {
+            return true;
+        };
         let path = storage.path.clone();
         #[cfg(test)]
         let fail_sync = self.fail_dir_sync.load(Ordering::SeqCst);
@@ -929,15 +976,7 @@ impl Daemon {
             vault::sync_vault_dir(&path).is_ok()
         })
         .await;
-
-        if matches!(synced, Ok(true)) {
-            self.reset_unsynced.store(false, Ordering::SeqCst);
-            info!("the earlier reset is on disk now");
-            Ok(())
-        } else {
-            error!("the earlier reset still isn't on disk: nothing new is set up (reset again)");
-            Err(DaemonError::StorageFailed)
-        }
+        matches!(synced, Ok(true))
     }
 
     /// Re-seals the open vault as it is, with `config` if given. The caller

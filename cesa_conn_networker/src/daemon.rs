@@ -321,8 +321,15 @@ struct KeySlots {
     /// The saved vault is of an older version: it can't be opened, only
     /// reset (stays locked).
     outdated: bool,
-    /// `d_key` is in the OS keychain.
+    /// `d_key` is in the OS keychain (shown to the UI; with Enhanced, or
+    /// for an item that belongs to another vault, only so it can be
+    /// removed).
     auto_login: bool,
+    /// The keychain item is known to belong to the open vault: turned on
+    /// here, or it logged in at the start. Only then is it rewritten on a
+    /// data-password change; an item merely found there is never taken as
+    /// the user's consent for this vault.
+    auto_login_grant: bool,
     /// Header reads applied while locked, counted: a status recheck that
     /// read the file before a newer read (an unlock's) was applied never
     /// overwrites it.
@@ -370,6 +377,10 @@ impl KeySlots {
         true
     }
 }
+
+/// [`Daemon::reset_unsynced`] for a start that found no vault and couldn't
+/// sync its directory (never a reset's number: those count up from 1).
+const START_UNSYNCED: u64 = u64::MAX;
 
 /* unlock guessing */
 /// Unlock attempts that run back to back; after this many wrong passwords
@@ -424,10 +435,13 @@ pub struct Daemon {
     /// there to change the file under it).
     #[cfg(test)]
     vault_read: tokio::sync::Notify,
-    /// A reset deleted the vault but couldn't make that durable (its
-    /// directory sync failed): nothing new is set up until a sync works
-    /// ([`Daemon::finish_reset`]).
-    reset_unsynced: AtomicBool,
+    /// A deletion of the vault isn't durable yet (a reset's directory sync
+    /// failed, or a start found no vault and couldn't sync): the reset's
+    /// number ([`START_UNSYNCED`] for a start), 0 when none is. Nothing new
+    /// is set up until a sync works ([`Daemon::finish_reset`]); a number,
+    /// not a flag, so a sync that started before a newer reset never
+    /// clears that one.
+    reset_unsynced: std::sync::atomic::AtomicU64,
     /// Makes a reset's directory sync fail (tests).
     #[cfg(test)]
     fail_dir_sync: AtomicBool,
@@ -540,7 +554,7 @@ impl Daemon {
             derive_slot: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             vault_read: tokio::sync::Notify::new(),
-            reset_unsynced: AtomicBool::new(false),
+            reset_unsynced: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_dir_sync: AtomicBool::new(false),
             change_slot: Arc::new(Semaphore::new(1)),
@@ -694,6 +708,14 @@ impl Daemon {
             Ok(Ok(Some(file))) => vault::read_header(&file),
             Ok(Ok(None)) => {
                 info!("no saved vault yet");
+                // a reset before the last stop may not be on disk yet (its
+                // sync failed): made durable before anything new is set up
+                if !self.sync_vault_dir().await {
+                    self.reset_unsynced.store(START_UNSYNCED, Ordering::SeqCst);
+                    error!(
+                        "syncing the data directory failed: nothing is set up until it works (a deleted vault might come back in a power cut)"
+                    );
+                }
                 return;
             }
             Ok(Err(e)) => Err(e),
@@ -774,6 +796,8 @@ impl Daemon {
 
         match self.unlock_with(DataKey::new(key), &bound_to).await {
             Ok(true) => {
+                // it opened this very vault: the user's grant for it
+                self.keys.write().await.auto_login_grant = true;
                 info!("vault unlocked by automatic login");
                 self.apply_network().await;
             }
@@ -788,7 +812,11 @@ impl Daemon {
                 let store = storage.store.clone();
                 let removed = blocking(move || store.delete(Item::DataKey)).await;
                 if matches!(removed, Ok(Ok(()))) {
-                    self.keys.write().await.auto_login = false;
+                    {
+                        let mut keys = self.keys.write().await;
+                        keys.auto_login = false;
+                        keys.auto_login_grant = false;
+                    }
                 }
                 warn!(
                     "automatic login key no longer opens the vault: removed, enter the data password"
@@ -1032,7 +1060,15 @@ pub async fn run() {
     if clipboard.is_none() {
         warn!("no clipboard support on this platform yet: clipboard sync stays off");
     }
-    let daemon = Arc::new(Daemon::new(platform_storage()).with_clipboard(clipboard));
+    // the data directory is prepared (and fsynced) off the async workers
+    let storage = match tokio::task::spawn_blocking(platform_storage).await {
+        Ok(storage) => storage,
+        Err(_) => {
+            error!("preparing the data directory failed: keys stay in RAM only");
+            None
+        }
+    };
+    let daemon = Arc::new(Daemon::new(storage).with_clipboard(clipboard));
     daemon.start().await;
 
     let token = CancellationToken::new();
@@ -1512,6 +1548,20 @@ mod tests {
         assert!(!status.locked && status.auto_login);
         assert_eq!(key_bytes(&daemon).await, before);
 
+        // logged in by it: the grant is this vault's, so a data-password
+        // change renews it and the next start still logs in
+        ask(
+            &daemon,
+            Request::SetDataPassword(update(b"a renewed data password")),
+        )
+        .await
+        .unwrap();
+        let renewed = key_bytes(&daemon).await;
+        drop(daemon);
+        let daemon = storage.daemon().await;
+        assert!(!daemon.status().await.locked);
+        assert_eq!(key_bytes(&daemon).await, renewed);
+
         ask(&daemon, Request::SetAutoLogin(false)).await.unwrap();
         assert!(!storage.store.has(Item::DataKey).await);
         drop(daemon);
@@ -1575,6 +1625,21 @@ mod tests {
         let status = daemon.status().await;
         assert!(status.locked && status.auto_login);
         assert!(storage.store.has(Item::DataKey).await);
+
+        // the item found there is no consent for this vault: unlocked by
+        // hand and its data password changed, the item is never rewritten
+        ask(&daemon, Request::Unlock(update(DATA_PW)))
+            .await
+            .unwrap();
+        let sets = storage.store.sets.load(Ordering::SeqCst);
+        ask(
+            &daemon,
+            Request::SetDataPassword(update(b"another data password")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.store.sets.load(Ordering::SeqCst), sets);
+        assert_eq!(storage.store.value(Item::DataKey).await, Some(item.clone()));
         drop(daemon);
 
         // the right vault back: it logs in by itself again
@@ -4300,7 +4365,45 @@ mod tests {
         daemon.fail_dir_sync.store(false, Ordering::SeqCst);
         setup(&daemon).await;
         assert!(daemon.status().await.saved);
-        assert!(!daemon.reset_unsynced.load(Ordering::SeqCst));
+        assert_eq!(daemon.reset_unsynced.load(Ordering::SeqCst), 0);
+    }
+
+    /// Test that a sync that started while one reset was pending never
+    /// clears a newer reset's pending deletion (only its own)
+    #[tokio::test]
+    async fn test_reset_pending_cleared_only_by_its_sync() {
+        let daemon = Daemon::default();
+        daemon.reset_unsynced.store(1, Ordering::SeqCst);
+        let seen = daemon.reset_unsynced.load(Ordering::SeqCst);
+        // a newer reset, also unsynced, comes in during the sync
+        daemon.reset_unsynced.store(2, Ordering::SeqCst);
+        assert!(!daemon.clear_reset_pending(seen));
+        assert_eq!(daemon.reset_unsynced.load(Ordering::SeqCst), 2);
+        assert!(daemon.clear_reset_pending(2));
+        assert_eq!(daemon.reset_unsynced.load(Ordering::SeqCst), 0);
+    }
+
+    /// Test that a start finding no vault syncs the data directory first,
+    /// and while that fails nothing is set up (the gate of an incomplete
+    /// reset survives a restart)
+    #[tokio::test]
+    async fn test_start_syncs_before_setup() {
+        let storage = TestStorage::new("start-sync");
+        let daemon = Arc::new(Daemon::new(Some(Storage {
+            store: storage.store.clone(),
+            path: storage.path(),
+        })));
+        daemon.fail_dir_sync.store(true, Ordering::SeqCst);
+        daemon.start().await;
+        assert_eq!(
+            ask(&daemon, Request::SetAuthPassword(update(AUTH_PW))).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert!(daemon.is_fresh().await);
+
+        daemon.fail_dir_sync.store(false, Ordering::SeqCst);
+        setup(&daemon).await;
+        assert!(daemon.status().await.saved);
     }
 
     /// Test that a Standard unlock never reads the keychain (a keychain

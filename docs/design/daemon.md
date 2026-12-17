@@ -833,8 +833,14 @@ Service `dev.czarekk.cesaconn`, one generic-password item:
   vault of a group shares `d_key` (same password, same `d_salt`), but each
   has its own storage salt, so the key logs in only to that vault, never
   to another vault of the group put in its place (a different identity
-  and peers). A restored backup of the same vault keeps its salt and
-  logs in as it did.
+  and peers). A restored backup of the same vault keeps its salt and logs
+  in as it did, as long as the saved key still opens it (after a
+  data-password change since the backup it doesn't: the start then
+  removes it, 6.2). The daemon tracks whether the item is known to be
+  the open vault's (turned on here, or it logged in at the start); only
+  then is it rewritten on a data-password change. An item merely found in
+  the keychain (another vault's, an older form) is shown as on so it can
+  be removed, never renewed.
 
 macOS: the login keychain with synchronisation off (never iCloud). The
 data-protection keychain with `WhenUnlockedThisDeviceOnly` needs the
@@ -1900,7 +1906,11 @@ Order, under the change slot:
    set up or joined (`SetAuthPassword`, `SetDataPassword`, a join try
    the sync first and answer `StorageFailed` while it fails), so no new
    vault exists while the old one might come back, and a reset run again
-   can't delete a vault set up meanwhile. This is the decisive step:
+   can't delete a vault set up meanwhile. The pending deletion is kept by
+   the reset's number, so a sync that started before a newer reset never
+   clears that one. A restart keeps the gate too: a start that finds no
+   vault syncs the data directory first, and while that fails nothing is
+   set up. This is the decisive step:
    without a vault the daemon starts fresh and ignores the keychain. If it
    fails, nothing else changed (`StorageFailed`, networking follows the
    unchanged state again);
@@ -1979,7 +1989,11 @@ Tests (`cargo test --workspace --all-features`):
   completes), a Standard unlock reading no keychain (counted), the
   automatic-login key bound to its vault (another vault of the group in
   its place stays locked and the key is kept; the right vault back logs
-  in; an older version's 32-byte item isn't used), a save whose directory
+  in; an older version's 32-byte item isn't used; an item merely found
+  there never renewed on a data-password change, one that logged in at
+  the start renewed and still logging in after it), a pending reset
+  deletion cleared only by its own sync (never a newer reset's), a start
+  with no vault syncing the directory before any setup, a save whose directory
   sync fails after the rename reported as saved (through the real
   writer),
   automatic login turned off while locked), an unlock opening the one
