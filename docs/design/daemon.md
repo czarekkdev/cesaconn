@@ -843,14 +843,13 @@ Service `dev.czarekk.cesaconn`, one generic-password item:
   vault of a group shares `d_key` (same password, same `d_salt`), but each
   has its own storage salt, so the key logs in only to that vault, never
   to another vault of the group put in its place (a different identity
-  and peers). A restored backup of the same vault keeps its salt and logs
-  in as it did, as long as the saved key still opens it. After a
-  data-password change since the backup whose new key replaced the item
-  it doesn't (the start then tries to remove it; if the keychain refuses,
-  it stays and automatic login is shown as on, 6.2). If that change
-  couldn't replace the item and couldn't delete it either, the previous
-  key stays (logged as an error at the change); it opens a backup only
-  if it is that backup's key. The daemon tracks whether the item is known to be
+  and peers). A restored backup of the same vault keeps its salt, so the
+  item logs it in exactly when the key it holds is that backup's key,
+  whatever passwords came in between (a data-password change rewrites the
+  item, or a failed rewrite leaves the previous key, logged as an error).
+  A key that doesn't open the vault on disk is removed at the start (if
+  the keychain refuses, it stays and automatic login is shown as on,
+  6.2). The daemon tracks whether the item is known to be
   the open vault's (turned on here, or it logged in at the start); only
   then is it rewritten on a data-password change. An item merely found in
   the keychain (another vault's, an older form) is shown as on so it can
