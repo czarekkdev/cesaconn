@@ -79,6 +79,15 @@ pub(super) fn handle_link_event(app: &mut App, event: LinkEvent) {
             if status.auto_login {
                 app.auto_login_on_sent = false;
             }
+            // a fresh device (a reset, also one that answered incomplete):
+            // whatever an Enhanced attempt left was about a vault that is gone
+            let fresh =
+                !status.saved && !status.locked && !status.auth_key_set && !status.data_key_set;
+            if fresh {
+                app.enhanced_unsettled = false;
+                app.enhanced_notice = None;
+                app.auto_login_on_sent = false;
+            }
             let was_outdated =
                 matches!(&app.daemon, DaemonState::Up(s) if s.locked && s.vault_outdated);
             if was_outdated && status.locked && !status.vault_outdated {

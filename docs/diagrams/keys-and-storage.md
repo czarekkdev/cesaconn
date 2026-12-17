@@ -40,7 +40,7 @@ flowchart TB
         r1["a_key, d_key, a_salt, d_salt,<br/>DEK, identity seed, peers"]
     end
     subgraph kc["OS keychain (macOS, device only, never synced)"]
-        k2["data-key: d_key (32)<br/>only with automatic login,<br/>never written in Enhanced mode<br/>(removal of a leftover tried after UnlockBoth;<br/>if the keychain refuses, it stays<br/>and automatic login shows on)"]
+        k2["data-key: d_key (32) || storage salt (32)<br/>(bound to the vault it was turned on for)<br/>only with automatic login,<br/>never written in Enhanced mode<br/>(removal of a leftover tried after UnlockBoth;<br/>if the keychain refuses, it stays<br/>and automatic login shows on)"]
     end
     subgraph file["vault.bin (0600, private dir)"]
         f0["header (plain, authenticated):<br/>CESAVLT\0 || 0x03 || mode ||<br/>a_salt || d_salt || storage salt"]

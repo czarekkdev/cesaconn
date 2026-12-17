@@ -28,6 +28,8 @@ impl Daemon {
         if !self.is_fresh().await {
             return Err(DaemonError::AlreadyInGroup);
         }
+        // a reset not yet on disk is finished first, or nothing is joined
+        self.finish_reset().await?;
         // a reset from here on makes this join void
         let resets = self.resets.load(Ordering::SeqCst);
 

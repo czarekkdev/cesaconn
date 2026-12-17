@@ -342,11 +342,19 @@ impl KeySlots {
             return;
         }
         self.header_reads = self.header_reads.wrapping_add(1);
-        self.outdated = matches!(header, Err(VaultErrors::Outdated));
-        if let Ok(header) = header {
-            self.locked_enhanced = header.mode == Mode::Enhanced;
-        } else if self.outdated {
-            self.locked_enhanced = false;
+        match header {
+            Ok(header) => {
+                self.outdated = false;
+                self.locked_enhanced = header.mode == Mode::Enhanced;
+            }
+            Err(VaultErrors::Outdated) => {
+                self.outdated = true;
+                self.locked_enhanced = false;
+            }
+            // unreadable, or of a newer version: says nothing about which
+            // vault is there, so what was known stays (never taken for a
+            // vault of this version)
+            Err(_) => {}
         }
     }
 
@@ -416,6 +424,10 @@ pub struct Daemon {
     /// there to change the file under it).
     #[cfg(test)]
     vault_read: tokio::sync::Notify,
+    /// A reset deleted the vault but couldn't make that durable (its
+    /// directory sync failed): nothing new is set up until a sync works
+    /// ([`Daemon::finish_reset`]).
+    reset_unsynced: AtomicBool,
     /// Makes a reset's directory sync fail (tests).
     #[cfg(test)]
     fail_dir_sync: AtomicBool,
@@ -528,6 +540,7 @@ impl Daemon {
             derive_slot: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             vault_read: tokio::sync::Notify::new(),
+            reset_unsynced: AtomicBool::new(false),
             #[cfg(test)]
             fail_dir_sync: AtomicBool::new(false),
             change_slot: Arc::new(Semaphore::new(1)),
@@ -629,8 +642,14 @@ impl Daemon {
     /// One state change; the caller holds the change slot.
     async fn change(self: &Arc<Self>, request: Request) -> Result<(), DaemonError> {
         let result = match request {
-            Request::SetAuthPassword(update) => self.set_password(KeyKind::Auth, update).await,
-            Request::SetDataPassword(update) => self.set_password(KeyKind::Data, update).await,
+            Request::SetAuthPassword(update) => match self.finish_reset().await {
+                Ok(()) => self.set_password(KeyKind::Auth, update).await,
+                Err(e) => Err(e),
+            },
+            Request::SetDataPassword(update) => match self.finish_reset().await {
+                Ok(()) => self.set_password(KeyKind::Data, update).await,
+                Err(e) => Err(e),
+            },
             Request::Unlock(update) => self.unlock(update).await,
             Request::UnlockBoth(passwords) => self.unlock_both(passwords).await,
             Request::SetAutoLogin(on) => self.set_auto_login(on).await,
@@ -736,19 +755,33 @@ impl Daemon {
 
         self.keys.write().await.auto_login = true;
 
-        if d_key.len() != 32 {
-            warn!("automatic login key has the wrong size: enter the data password");
+        // d_key || the storage salt of the vault it was turned on for
+        let parts = (d_key.len() == keys::AUTO_LOGIN_ITEM_LEN)
+            .then(|| d_key.get(..32).zip(d_key.get(32..)))
+            .flatten();
+        let Some((key_part, bound_part)) = parts else {
+            warn!(
+                "automatic login key has the wrong size (an older version's?): enter the data password, then turn automatic login on again"
+            );
             return;
-        }
-        // copied straight into a zeroizing buffer, no plain array in between
+        };
+        // copied straight into zeroizing buffers, no plain array in between
         let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&d_key);
+        key.copy_from_slice(key_part);
+        let mut bound_to = Zeroizing::new([0u8; 32]);
+        bound_to.copy_from_slice(bound_part);
         drop(d_key);
 
-        match self.unlock_with(DataKey::new(key)).await {
-            Ok(()) => {
+        match self.unlock_with(DataKey::new(key), &bound_to).await {
+            Ok(true) => {
                 info!("vault unlocked by automatic login");
                 self.apply_network().await;
+            }
+            Ok(false) => {
+                // kept: it is the user's, for the vault it was turned on for
+                warn!(
+                    "the automatic login key belongs to another vault than the one here: not used, enter the data password"
+                );
             }
             Err(DaemonError::WrongPassword) => {
                 // a stale key that no longer opens the vault: remove it
@@ -1485,6 +1518,79 @@ mod tests {
 
         let daemon = storage.daemon().await;
         assert!(daemon.status().await.locked);
+    }
+
+    /// Test that the automatic-login key logs in only to the vault it was
+    /// turned on for: another vault of the same group (same d_key, its own
+    /// storage salt and identity) put in its place stays locked, and the
+    /// key is kept (shown as on) for when the right vault is back; a key
+    /// of an older version's size isn't used
+    #[tokio::test]
+    async fn test_auto_login_bound_to_vault() {
+        let storage = TestStorage::new("auto-bound");
+        let daemon = storage.daemon().await;
+        setup(&daemon).await;
+        ask(&daemon, Request::SetAutoLogin(true)).await.unwrap();
+        let own = std::fs::read(storage.path()).unwrap();
+        let item = storage.store.value(Item::DataKey).await.unwrap();
+        assert_eq!(item.len(), keys::AUTO_LOGIN_ITEM_LEN);
+
+        // the same group's d_key, another vault (salt, identity)
+        let other = {
+            let peers = daemon.encoded_peers().await.unwrap();
+            let addresses = daemon.encoded_addresses().await;
+            let (header, d_key, a_key, config) = {
+                let keys = daemon.keys.read().await;
+                let open = keys.vault.as_ref().unwrap();
+                let header = Header {
+                    mode: Mode::Standard,
+                    a_salt: open.header.a_salt.clone(),
+                    d_salt: open.header.d_salt.clone(),
+                    storage_salt: Zeroizing::new([0x77; 32]),
+                };
+                let copies = (
+                    header,
+                    keys.d_key.clone().unwrap(),
+                    keys.a_key.clone().unwrap(),
+                    open.config,
+                );
+                drop(keys);
+                copies
+            };
+            let dek = vault::generate_dek().unwrap();
+            let kek = vault::derive_kek(&header, &d_key, None).unwrap();
+            let wrapped = vault::wrap_dek(&header, &kek, &dek).unwrap();
+            let contents = VaultContents {
+                a_key: Some(a_key),
+                config: config.encode(&addresses),
+                identity: DeviceKeypairs::new_seed().unwrap(),
+                peers,
+            };
+            vault::seal(&header, &wrapped, &dek, &contents).unwrap()
+        };
+        drop(daemon);
+
+        vault::write_file_atomic(&storage.path(), &other).unwrap();
+        let daemon = storage.daemon().await;
+        let status = daemon.status().await;
+        assert!(status.locked && status.auto_login);
+        assert!(storage.store.has(Item::DataKey).await);
+        drop(daemon);
+
+        // the right vault back: it logs in by itself again
+        vault::write_file_atomic(&storage.path(), &own).unwrap();
+        let daemon = storage.daemon().await;
+        assert!(!daemon.status().await.locked);
+        drop(daemon);
+
+        // an older version's item (d_key alone): not used, shown as on
+        storage
+            .store
+            .put(Item::DataKey, item.get(..32).unwrap())
+            .await;
+        let daemon = storage.daemon().await;
+        let status = daemon.status().await;
+        assert!(status.locked && status.auto_login);
     }
 
     /// Test changing the data password: the vault is re-wrapped, so after a
@@ -2225,6 +2331,12 @@ mod tests {
         assert!(!keys.follow_recheck(seen, &valid));
         assert!(keys.outdated && !keys.locked_enhanced);
 
+        // a file this build can't read (a newer version) is never taken
+        // for a vault of this version: still outdated
+        let seen = keys.header_reads;
+        assert!(keys.follow_recheck(seen, &Err(VaultErrors::UnknownVersion)));
+        assert!(keys.outdated);
+
         // nothing in between: the recheck is applied
         let seen = keys.header_reads;
         assert!(keys.follow_recheck(seen, &valid));
@@ -2596,7 +2708,8 @@ mod tests {
         .unwrap();
     }
 
-    /// Test that a stale automatic-login key is removed instead of kept
+    /// Test that a stale automatic-login key (bound to this vault, but no
+    /// longer opening it) is removed instead of kept
     #[tokio::test]
     async fn test_stale_auto_login_key_removed() {
         let storage = TestStorage::new("stale");
@@ -2604,12 +2717,9 @@ mod tests {
         setup(&daemon).await;
         drop(daemon);
 
-        storage
-            .store
-            .items
-            .lock()
-            .await
-            .insert(Item::DataKey, Zeroizing::new(vec![0x42; 32]));
+        let header = vault::read_header(&std::fs::read(storage.path()).unwrap()).unwrap();
+        let stale = keys::auto_login_item(&[0x42; 32], &header);
+        storage.store.put(Item::DataKey, &stale).await;
 
         let daemon = storage.daemon().await;
         let status = daemon.status().await;
@@ -4153,7 +4263,9 @@ mod tests {
         ask(&daemon, Request::ResetDevice).await.unwrap();
         assert!(!storage.store.has(Item::DataKey).await);
 
-        // the vault goes, but its deletion isn't durable: reported
+        // the vault goes, but its deletion isn't durable: reported, and
+        // nothing new is set up or joined until a sync works (a reset run
+        // again then can't delete a successor)
         setup(&daemon).await;
         daemon.fail_dir_sync.store(true, Ordering::SeqCst);
         assert_eq!(
@@ -4162,8 +4274,33 @@ mod tests {
         );
         assert!(daemon.is_fresh().await);
         assert!(!storage.path().exists());
+        assert_eq!(
+            ask(&daemon, Request::SetAuthPassword(update(AUTH_PW))).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert_eq!(
+            ask(&daemon, Request::SetDataPassword(update(DATA_PW))).await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert_eq!(
+            daemon
+                .join_group(
+                    JoinPasswords {
+                        auth: update(AUTH_PW),
+                        data: update(DATA_PW),
+                    },
+                    None,
+                )
+                .await,
+            Err(DaemonError::StorageFailed)
+        );
+        assert!(daemon.is_fresh().await);
+
+        // the sync works again: setting up finishes the reset first
         daemon.fail_dir_sync.store(false, Ordering::SeqCst);
-        ask(&daemon, Request::ResetDevice).await.unwrap();
+        setup(&daemon).await;
+        assert!(daemon.status().await.saved);
+        assert!(!daemon.reset_unsynced.load(Ordering::SeqCst));
     }
 
     /// Test that a Standard unlock never reads the keychain (a keychain

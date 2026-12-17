@@ -332,15 +332,20 @@ elsewhere `keychain_unavailable` is set and `SetAutoLogin` answers
    decision: the app is still in testing). The way out is a reset, or
    restoring a valid backup of the current version: while locked and
    outdated, every `Status` reads the file's header again (only the header
-   is looked at: no key, no Argon2, no guess counted; a failed read
-   changes nothing), so a restored vault is seen without a restart and the
+   is looked at: no key, no Argon2, no guess counted; a failed read, or a
+   file of an unknown newer version, changes nothing: it is never taken
+   for a vault of this version), so a restored vault is seen without a restart and the
    UI offers to unlock it. Header reads are counted: a recheck that read
    the file before an unlock's read was applied is dropped. An unlock
    always applies its own read (the copy it opens), so it can replace a
    recheck that read a newer file just before; the next recheck or unlock
    reads the file again. Then, in Standard mode only, if the keychain has
    a `data-key` item, try automatic login:
-   - wrong size: stay locked, warn;
+   - wrong size (e.g. an older version's 32-byte item): stay locked, warn
+     (shown as on; turning it on again writes the new form);
+   - bound to another vault (its storage salt isn't this file's, checked
+     on the copy that is opened): not used, kept (it is the user's, for
+     the vault it was turned on for), stay locked, warn;
    - it no longer opens the vault: delete it from the keychain, stay locked;
    - success: Open.
    In Enhanced mode the start doesn't touch the keychain at all, no read
@@ -495,7 +500,8 @@ His decision: the change is allowed, and the mismatch is **shown as
 Opt-in, after this warning: *"Your data key will be stored in the OS keychain.
 Its security then depends on your operating system and account: anyone who can
 unlock your user session can use it. We can't vouch for that."* On: `d_key`
-goes into the keychain item `data-key`. Off: the item is deleted. Turning
+goes into the keychain item `data-key`, bound to this vault (8.2). Off: the
+item is deleted. Turning
 it on needs an open, saved vault (`Locked` / `NotSaved` otherwise), a
 keychain backend
 (`StorageFailed` without one; the TUI shows the switch as not supported),
@@ -821,7 +827,14 @@ any more); the keychain stays only for automatic login.
 ### 8.2 Keychain **[built on macOS]**
 
 Service `dev.czarekk.cesaconn`, one generic-password item:
-- `data-key`: `d_key (32)`, automatic login only (Standard mode only).
+- `data-key`: `d_key (32) || storage salt (32)`, automatic login only
+  (Standard mode only). The storage salt is the one of the vault it was
+  turned on for (and rewritten with on a data-password change): every
+  vault of a group shares `d_key` (same password, same `d_salt`), but each
+  has its own storage salt, so the key logs in only to that vault, never
+  to another vault of the group put in its place (a different identity
+  and peers). A restored backup of the same vault keeps its salt and
+  logs in as it did.
 
 macOS: the login keychain with synchronisation off (never iCloud). The
 data-protection keychain with `WhenUnlockedThisDeviceOnly` needs the
@@ -1883,7 +1896,11 @@ Order, under the change slot:
    durable only once a directory sync succeeds: if it fails, the reset
    still goes on (memory, keychain) but answers `StorageFailed`, so the
    UI says to run it again, and a power cut before the next successful
-   sync may bring the old vault back. This is the decisive step:
+   sync may bring the old vault back. Until a sync works, nothing new is
+   set up or joined (`SetAuthPassword`, `SetDataPassword`, a join try
+   the sync first and answer `StorageFailed` while it fails), so no new
+   vault exists while the old one might come back, and a reset run again
+   can't delete a vault set up meanwhile. This is the decisive step:
    without a vault the daemon starts fresh and ignores the keychain. If it
    fails, nothing else changed (`StorageFailed`, networking follows the
    unchanged state again);
@@ -1893,9 +1910,11 @@ Order, under the change slot:
    are deleted, each tried on its own so one refused never keeps the
    other (a platform without a keychain has nothing to delete). A failure
    leaves a fresh device and returns `StorageFailed`; a second reset
-   removes what is left, if the keychain accepts it then. The TUI drops whatever an Enhanced attempt left
-   pending (a notice, an unknown outcome): it was about the vault that is
-   gone.
+   removes what is left, if the keychain accepts it then (refused again:
+   it stays, `StorageFailed` again). The TUI drops whatever an Enhanced
+   attempt left pending (a notice, an unknown outcome) on a reset that
+   answered done, and at the next status of a fresh device whatever the
+   answer: it was about the vault that is gone.
 
 Nothing from before comes back: a handshake of the old network that
 finishes late pairs into the old, dropped list (the daemon and the next
@@ -1952,12 +1971,17 @@ Tests (`cargo test --workspace --all-features`):
   writing the key, leaving Enhanced removing a leftover first (a refused
   removal refuses the switch, no automatic login after a restart), no
   keychain read around `UnlockBoth` (counted), a status recheck that read
-  the file before an unlock's newer read dropped, a reset deleting the
-  older version's `salts` item too (each item tried on its own; a vault
+  the file before an unlock's newer read dropped (a file of an unknown
+  version never clearing "outdated"), a reset deleting the older
+  version's `salts` item too (each item tried on its own; a vault
   deletion that isn't durable or an item left answers `StorageFailed`,
-  the retry completes), a Standard unlock reading no keychain (counted),
-  a save whose directory sync fails
-  after the rename reported as saved (through the real writer),
+  nothing is set up or joined until the sync works, the retry
+  completes), a Standard unlock reading no keychain (counted), the
+  automatic-login key bound to its vault (another vault of the group in
+  its place stays locked and the key is kept; the right vault back logs
+  in; an older version's 32-byte item isn't used), a save whose directory
+  sync fails after the rename reported as saved (through the real
+  writer),
   automatic login turned off while locked), an unlock opening the one
   file it read (paused right after the read by a test-only signal,
   bounded, for both unlock requests), an outdated vault
@@ -2056,7 +2080,8 @@ Tests (`cargo test --workspace --all-features`):
   automatic-login warning while turning it on is on its way (gone after
   a refusal), two lost answers with both switches off said as the
   current settings (never "stayed off"), a reset dropping a pending
-  Enhanced attempt, a wrong password reported for the request sent (also
+  Enhanced attempt (also when the reset answered incomplete: dropped at
+  the fresh status), a wrong password reported for the request sent (also
   after a failed refresh), a restored vault cancelling a reset
   confirmation asked for while outdated (also after a failed refresh,
   also when the restored vault is unlocked; a reset asked for on its own
@@ -2301,7 +2326,15 @@ Proposed in the own-vault-salts / Enhanced security PR, for his review:
 - Linux now saves its vault (it was RAM only for lack of a keychain); only
   automatic login waits for a Linux keychain backend (15);
 - the old keychain item `salts` is never read or written; a reset deletes
-  it, and a one-line command removes it by hand (8.2).
+  it, and a one-line command removes it by hand (8.2);
+- the automatic-login item is `d_key || storage salt`, bound to the vault
+  it was turned on for (CodeRabbit: with the salts in the vault, a bare
+  `d_key` would log in to any vault of the group put in its place); an
+  item of the earlier 32-byte form isn't used, automatic login is turned
+  on again (8.2);
+- a reset whose vault deletion couldn't be synced answers `StorageFailed`
+  and blocks any new setup or join until a sync works, instead of
+  answering done (14.2).
 
 Proposed in the connect-by-address PR, for his review:
 - `a` on Devices for a typed IP address, as two new requests (IPC 9)

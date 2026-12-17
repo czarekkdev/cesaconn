@@ -4,6 +4,22 @@
 
 use super::*;
 
+/// Length of the automatic-login keychain item: `d_key (32) || storage
+/// salt (32)`.
+pub(super) const AUTO_LOGIN_ITEM_LEN: usize = 64;
+
+/// The automatic-login keychain item for the vault with `header`: the data
+/// key bound to that vault's own storage salt. Every vault of a group
+/// shares `d_key` (same password, same `d_salt`), but each has its own
+/// storage salt, so the key logs in only to the vault it was turned on
+/// for, never to another vault of the group put in its place.
+pub(super) fn auto_login_item(d_key: &[u8; 32], header: &Header) -> Zeroizing<Vec<u8>> {
+    let mut item = Zeroizing::new(Vec::with_capacity(AUTO_LOGIN_ITEM_LEN));
+    item.extend_from_slice(d_key);
+    item.extend_from_slice(header.storage_salt.as_slice());
+    item
+}
+
 impl Daemon {
     /// Sets a new password: derive, save (if the vault is open), then keep.
     pub(super) async fn set_password(
@@ -150,8 +166,8 @@ impl Daemon {
             && header.mode == Mode::Standard
         {
             let store = storage.store.clone();
-            let d_key = Zeroizing::new(*key);
-            let saved = blocking(move || store.set(Item::DataKey, d_key.as_slice())).await;
+            let item = auto_login_item(key, &header);
+            let saved = blocking(move || store.set(Item::DataKey, item.as_slice())).await;
 
             if !matches!(saved, Ok(Ok(()))) {
                 // the old keychain key may no longer open the vault: remove
@@ -411,8 +427,14 @@ impl Daemon {
         }
     }
 
-    /// Opens the vault on disk now with `d_key` (automatic login).
-    pub(super) async fn unlock_with(&self, d_key: DataKey) -> Result<(), DaemonError> {
+    /// Opens the vault on disk now with `d_key` (automatic login), only if
+    /// it is the vault the key was saved for (its storage salt is
+    /// `bound_to`): `Ok(false)`, nothing opened, for another vault.
+    pub(super) async fn unlock_with(
+        &self,
+        d_key: DataKey,
+        bound_to: &[u8; 32],
+    ) -> Result<bool, DaemonError> {
         let Some(storage) = &self.storage else {
             return Err(DaemonError::NotSaved);
         };
@@ -422,7 +444,14 @@ impl Daemon {
             .await?
             .map_err(storage_error)?
             .ok_or(DaemonError::NotSaved)?;
-        self.open_file(&file, d_key, None).await
+        // checked on the copy that is opened: a file swapped after a check
+        // can't slip through
+        let header = vault::read_header(&file).map_err(storage_error)?;
+        if header.storage_salt.as_slice() != bound_to.as_slice() {
+            return Ok(false);
+        }
+        self.open_file(&file, d_key, None).await?;
+        Ok(true)
     }
 
     /// Opens the vault `file` with `d_key`, and `a_key` in Enhanced mode,
@@ -544,10 +573,10 @@ impl Daemon {
             if open.header.mode == Mode::Enhanced {
                 return Err(DaemonError::AutoLoginConflict);
             }
-            keys.d_key
-                .as_ref()
-                .map(|k| k.expose().clone())
-                .ok_or(DaemonError::NotSaved)?
+            let d_key = keys.d_key.as_ref().ok_or(DaemonError::NotSaved)?;
+            let item = auto_login_item(d_key.expose(), &open.header);
+            drop(keys);
+            item
         };
 
         let store = storage.store.clone();
@@ -828,8 +857,14 @@ impl Daemon {
             .map_err(storage_error)?;
             // gone, so the state below follows; only the answer says it
             // isn't durable yet
-            if removal == vault::Removal::Unsynced {
-                error!("the vault was deleted, but not made durable: reset again");
+            // nothing new is set up until a sync works, so a reset run
+            // again can't delete a vault made meanwhile
+            let unsynced = removal == vault::Removal::Unsynced;
+            self.reset_unsynced.store(unsynced, Ordering::SeqCst);
+            if unsynced {
+                error!(
+                    "the vault was deleted, but not made durable: reset again (setting up waits until it is)"
+                );
                 complete = false;
             }
         }
@@ -866,6 +901,41 @@ impl Daemon {
         if complete {
             Ok(())
         } else {
+            Err(DaemonError::StorageFailed)
+        }
+    }
+
+    /// After a reset whose vault deletion wasn't made durable (its directory
+    /// sync failed): syncs the directory again before anything new is set
+    /// up, so no new vault exists while the old one might still come back
+    /// in a power cut, and a reset run again can't delete a vault set up
+    /// meanwhile. `StorageFailed` while the sync still fails.
+    pub(super) async fn finish_reset(&self) -> Result<(), DaemonError> {
+        if !self.reset_unsynced.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+
+        let path = storage.path.clone();
+        #[cfg(test)]
+        let fail_sync = self.fail_dir_sync.load(Ordering::SeqCst);
+        let synced = blocking(move || {
+            #[cfg(test)]
+            if fail_sync {
+                return false;
+            }
+            vault::sync_vault_dir(&path).is_ok()
+        })
+        .await;
+
+        if matches!(synced, Ok(true)) {
+            self.reset_unsynced.store(false, Ordering::SeqCst);
+            info!("the earlier reset is on disk now");
+            Ok(())
+        } else {
+            error!("the earlier reset still isn't on disk: nothing new is set up (reset again)");
             Err(DaemonError::StorageFailed)
         }
     }

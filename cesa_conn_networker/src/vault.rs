@@ -790,9 +790,21 @@ pub enum Removal {
 /// the file but failed before its sync; whether that sync worked is the
 /// answer ([`Removal`]).
 pub fn delete_file(path: &Path) -> Result<Removal, VaultErrors> {
-    delete_file_with(path, |dir| {
-        std::fs::File::open(dir).and_then(|d| d.sync_all())
-    })
+    delete_file_with(path, sync_dir_io)
+}
+
+/// fsyncs the directory the vault file `path` is in (a reset that is
+/// finished later syncs its deletion this way).
+pub fn sync_vault_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no directory"))?;
+    sync_dir_io(dir)
+}
+
+/// fsyncs `dir`, so its entries (a rename, a deletion) are on disk.
+fn sync_dir_io(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
 /// [`delete_file`] with the directory fsync passed in (tests record it or

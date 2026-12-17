@@ -3617,6 +3617,28 @@ mod tests {
         handle_link_event(&mut app, status_event(Status::default()));
         assert_ne!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
         assert_eq!(app.enhanced_notice, None);
+
+        // a reset that answered incomplete: the fresh status drops it all
+        let mut app = confirm_enhanced_with_auto_login();
+        handle_link_event(
+            &mut app,
+            LinkEvent::EnhancedOnSet {
+                auto_login_off: Err(IpcErrors::Timeout),
+                enhanced: Err(IpcErrors::Daemon(DaemonError::AutoLoginConflict)),
+            },
+        );
+        handle_confirm_enhanced_input(&mut app, KeyCode::Esc, true);
+        app.enhanced_notice = Some(EnhancedNotice {
+            on: true,
+            lines: HALF_DONE_NOTICE,
+        });
+        handle_link_event(
+            &mut app,
+            LinkEvent::DeviceReset(Err(IpcErrors::Daemon(DaemonError::StorageFailed))),
+        );
+        handle_link_event(&mut app, status_event(Status::default()));
+        assert!(!app.enhanced_unsettled && app.enhanced_notice.is_none());
+        assert_ne!(app.active_popup, ActivePopup::ConfirmEnhanced(true));
     }
 
     /// Test that the Enhanced popup warns about automatic login while
